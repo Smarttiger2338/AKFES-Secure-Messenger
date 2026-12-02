@@ -3,11 +3,12 @@ from dataclasses import dataclass
 from typing import Literal
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_security_event
 from app.models.conversation import Conversation, ConversationMember
+from app.models.social import CommunityServer
 
 ConversationAction = Literal['settings', 'message', 'file', 'key', 'typing', 'read', 'call']
 ConversationTransition = Literal['accepted', 'rejected']
@@ -59,6 +60,26 @@ async def require_conversation_access(db: AsyncSession, conversation_id: str, us
     authorize_conversation_state(is_member=row is not None, status=row[0].status if row else '', action=action)
     conversation, membership = row
     return ConversationAccess(conversation=conversation, membership=membership)
+
+
+async def lock_community(db: AsyncSession, server_id: str, *, sending: bool = False) -> None:
+    # Use the same lock for membership edits, channel creation and message delivery.
+    # SQLite has no row locks; a write reservation also covers a not-yet-created server.
+    if db.get_bind().dialect.name == 'sqlite':
+        await db.execute(update(CommunityServer).where(CommunityServer.id == server_id)
+                         .values(name=CommunityServer.name))
+    else:
+        await db.execute(select(CommunityServer.id).where(CommunityServer.id == server_id)
+                         .with_for_update(read=sending))
+
+
+async def require_send_access(db: AsyncSession, room_id: str, user_id: str) -> ConversationAccess:
+    access = await require_conversation_access(db, room_id, user_id, 'message')
+    if access.conversation.type == 'channel' and access.conversation.server_id is not None:
+        await lock_community(db, access.conversation.server_id, sending=True)
+        # A removal may have completed between the membership check and the lock.
+        access = await require_conversation_access(db, room_id, user_id, 'message')
+    return access
 
 
 async def require_accepted_relationship(db: AsyncSession, current_user_id: str, target_user_id: str) -> None:

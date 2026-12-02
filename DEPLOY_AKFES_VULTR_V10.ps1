@@ -1,61 +1,60 @@
 ﻿param(
-    [string]$Server = 'api.akfes.kro.kr',
-    [string]$User = 'akfesadmin',
-    [string]$IdentityFile = (Join-Path $env:USERPROFILE '.ssh\akfes-vultr'),
+    [string]$Server = $env:AKFES_DEPLOY_SERVER,
+    [string]$User = $env:AKFES_DEPLOY_USER,
+    [string]$IdentityFile = $env:AKFES_DEPLOY_IDENTITY_FILE,
+    [string]$ExpectedFingerprint = $env:AKFES_DEPLOY_HOST_FINGERPRINT,
+    [string]$ExpectedArchiveHash = $env:AKFES_DEPLOY_ARCHIVE_SHA256,
     [switch]$DiagnosticsOnly,
     [ValidateRange(1, 20)]
     [int]$KeepReleaseCount = 3
 )
 
 $ErrorActionPreference = 'Stop'
-$ExpectedFingerprint = 'SHA256:l0oaTHXCkFl93YjVVNr6bRaMJItUvKlbHGcz9lYnDqs'
-$ExpectedArchiveHash = 'E450F4AC05667DAB32C736C2DE86CC2736206B91D0368F9F54A5EFB26FA430FD'
 $Archive = Join-Path $PSScriptRoot 'AKFES-Server-Release.tar.gz'
-$RemoteArchive = '/tmp/AKFES-Server-Release.tar.gz'
+$RemoteArchive = '/tmp/AKFES-Server-' + [Guid]::NewGuid().ToString('N') + '.tar.gz'
 
-foreach ($command in @('ssh','scp','ssh-keyscan','ssh-keygen')) {
+if ($Server -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]*$' -or $User -notmatch '^[a-zA-Z_][a-zA-Z0-9_.-]*[$]?$') {
+    throw 'Supply the SSH hostname and user with -Server and -User or the AKFES_DEPLOY_SERVER and AKFES_DEPLOY_USER environment variables.'
+}
+if ($ExpectedFingerprint -cnotmatch '^SHA256:[A-Za-z0-9+/]{43}$') {
+    throw 'Supply the verified ED25519 host fingerprint with -ExpectedFingerprint or AKFES_DEPLOY_HOST_FINGERPRINT.'
+}
+if (-not $IdentityFile -or -not (Test-Path -LiteralPath $IdentityFile -PathType Leaf)) {
+    throw 'Supply the private-key file path with -IdentityFile or AKFES_DEPLOY_IDENTITY_FILE.'
+}
+if ($ExpectedArchiveHash -notmatch '^[a-fA-F0-9]{64}$') { throw 'Supply the release SHA-256 with -ExpectedArchiveHash or AKFES_DEPLOY_ARCHIVE_SHA256.' }
+foreach ($command in @('ssh','scp','ssh-keyscan','ssh-keygen','tar')) {
     if (-not (Get-Command $command -ErrorAction SilentlyContinue)) { throw "$command is required." }
 }
 if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) { throw "Server archive is missing: $Archive" }
-if (-not (Test-Path -LiteralPath $IdentityFile -PathType Leaf)) { throw "Vultr SSH private key is missing: $IdentityFile" }
 $actualHash = (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash
 if ($actualHash -ne $ExpectedArchiveHash) { throw "Archive SHA-256 mismatch. Expected $ExpectedArchiveHash, got $actualHash" }
-$webIndex = Join-Path $PSScriptRoot 'server-source\web\index.html'
-if (-not (Test-Path -LiteralPath $webIndex -PathType Leaf)) { throw "Web entry point is missing: $webIndex" }
-$webIndexText = Get-Content -Raw -LiteralPath $webIndex
+$webIndexText = (& tar -xOf $Archive web/index.html) -join "`n"
+if ($LASTEXITCODE -ne 0) { throw 'The server archive is missing web/index.html.' }
 if ($webIndexText -notmatch 'src="(?<asset>/assets/index-[A-Za-z0-9_-]+\.js)"') {
     throw 'Web entry point does not reference a content-addressed JavaScript bundle.'
 }
 $ExpectedWebAsset = $Matches.asset
 
-Write-Host 'Verifying the Vultr SSH ED25519 host key through the normal OpenSSH connection...'
-$knownHosts = Join-Path ([IO.Path]::GetTempPath()) "akfes-vultr-known-hosts-$PID"
+Write-Host 'Verifying the SSH server key before authentication...'
+$knownHosts = Join-Path ([IO.Path]::GetTempPath()) ('akfes-known-hosts-' + [Guid]::NewGuid().ToString('N'))
 try {
-    $defaultKnownHosts = Join-Path $env:USERPROFILE '.ssh\known_hosts'
-    $sshDirectory = Split-Path -Parent $defaultKnownHosts
-    if (-not (Test-Path -LiteralPath $sshDirectory -PathType Container)) { New-Item -ItemType Directory -Path $sshDirectory -Force | Out-Null }
-    if (-not (Test-Path -LiteralPath $defaultKnownHosts -PathType Leaf)) { New-Item -ItemType File -Path $defaultKnownHosts -Force | Out-Null }
-
-    # This is intentionally the same connection form the operator already
-    # uses manually. It avoids ssh-keyscan, which is blocked on some Windows
-    # installations, and records a first-use key in normal known_hosts.
-    $probeOptions = @('-i',$IdentityFile,'-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=accept-new','-o','HostKeyAlgorithms=ssh-ed25519','-o','BatchMode=no','-o','ConnectTimeout=15')
-    $target = "${User}@${Server}"
-    Write-Host 'Connecting once to record the host key. Enter the SSH-key passphrase if prompted.' -ForegroundColor Yellow
-    & ssh @probeOptions $target exit
-    if ($LASTEXITCODE -ne 0) { throw "SSH host-key probe failed (exit $LASTEXITCODE). Verify that this exact command works: ssh -i `"$IdentityFile`" $target" }
-
-    $hostRecords = @(& ssh-keygen.exe -F $Server -f $defaultKnownHosts 2>$null | Where-Object { $_ -and -not $_.StartsWith('#') })
-    if ($hostRecords.Count -eq 0) { throw "OpenSSH connected but did not record a known_hosts entry for $Server." }
-    [IO.File]::WriteAllLines($knownHosts, $hostRecords, [Text.UTF8Encoding]::new($false))
-    $fingerprintLine = (& ssh-keygen.exe -lf $knownHosts -E sha256 2>$null | Where-Object { $_ -match [regex]::Escape($ExpectedFingerprint) } | Select-Object -First 1)
-    if (-not $fingerprintLine) {
-        $received = ((& ssh-keygen.exe -lf $knownHosts -E sha256 2>$null) | Select-Object -First 3) -join ' | '
-        throw "Vultr SSH host fingerprint mismatch. Expected $ExpectedFingerprint. Received: $received"
+    $defaultKnownHosts = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.ssh/known_hosts'
+    $hostRecords = @()
+    if (Test-Path -LiteralPath $defaultKnownHosts -PathType Leaf) {
+        $hostRecords = @(& ssh-keygen -F $Server -f $defaultKnownHosts 2>$null | Where-Object { $_ -match '^\S+\s+ssh-ed25519\s+' })
     }
-    Write-Host "SSH host fingerprint verified: $ExpectedFingerprint" -ForegroundColor Green
-
-    $sshOptions = @('-i',$IdentityFile,'-o','IdentitiesOnly=yes','-o',"UserKnownHostsFile=$knownHosts",'-o','StrictHostKeyChecking=yes','-o','BatchMode=no','-o','NumberOfPasswordPrompts=1')
+    if ($hostRecords.Count -eq 0) {
+        $hostRecords = @(& ssh-keyscan -T 10 -t ed25519 $Server 2>$null | Where-Object { $_ -match '^\S+\s+ssh-ed25519\s+' })
+    }
+    if ($hostRecords.Count -eq 0) { throw 'Could not read the ED25519 host key.' }
+    [IO.File]::WriteAllLines($knownHosts, [string[]]$hostRecords, [Text.UTF8Encoding]::new($false))
+    $fingerprints = @(& ssh-keygen -lf $knownHosts -E sha256)
+    if ($LASTEXITCODE -ne 0 -or $fingerprints.Count -ne $hostRecords.Count) { throw 'Could not verify every host key.' }
+    foreach ($line in $fingerprints) {
+        if (($line.Trim() -split '\s+')[1] -cne $ExpectedFingerprint) { throw 'The ED25519 host fingerprint does not match.' }
+    }
+    $sshOptions = @('-i',$IdentityFile,'-o','IdentitiesOnly=yes','-o',('UserKnownHostsFile="' + $knownHosts + '"'),'-o','GlobalKnownHostsFile=none','-o','StrictHostKeyChecking=yes','-o','HostKeyAlgorithms=ssh-ed25519','-o','BatchMode=no','-o','NumberOfPasswordPrompts=1')
     $target = "${User}@${Server}"
 
     $diagnosticScript = @"
@@ -156,7 +155,7 @@ exit 0
     }
 
     Write-Host 'Uploading the verified server-only archive...'
-    Write-Host 'At the next prompt, enter the passphrase of the akfes-vultr SSH private key (not the server sudo password).' -ForegroundColor Yellow
+    Write-Host 'At the next prompt, enter the passphrase of the SSH private key (not the server sudo password).' -ForegroundColor Yellow
     & scp @sshOptions -- $Archive "${target}:$RemoteArchive"
     if ($LASTEXITCODE -ne 0) { throw 'Server archive upload failed. The SSH private-key passphrase was incorrect, the key is not authorized, or SSH access is temporarily blocked.' }
 
@@ -180,6 +179,7 @@ for stale in /tmp/AKFES-Vultr-Server-v1.tar.gz /tmp/AKFES-Vultr-Server-v2.tar.gz
 done
 release='/opt/akfes/releases/$releaseName'
 test -f "`$archive"
+printf '%s  %s\n' '$ExpectedArchiveHash' "`$archive" | sha256sum -c -
 sudo install -d -o root -g root -m 0755 "`$release"
 # The archive is intentionally created with deploy/, server/, web/, etc. at
 # its root.  Do not strip the first component: doing so turns web/index.html

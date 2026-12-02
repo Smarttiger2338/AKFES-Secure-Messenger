@@ -1,0 +1,66 @@
+.akfes-shell .contact-notice {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  justify-content: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 6px 8px 13px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 13px;
+  background: var(--workspace-raised);
+  color: var(--workspace-text);
+}
+.contact-notice[data-surface="auth"] { margin: 14px 0 0; }
+.contact-notice[data-surface="chat"] { margin: 6px var(--workspace-chat-inset); }
+.contact-notice[data-surface="inbox"] { margin: 6px 16px; }
+.contact-notice-copy { flex: 1; min-width: 0; }
+.contact-notice-copy strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.contact-notice-copy bdi { color: var(--workspace-mint); }
+.contact-notice-copy p {
+  margin: 3px 0 0;
+  color: var(--workspace-muted);
+  font-size: 12px;
+  line-height: 1.55;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.akfes-shell .contact-notice[data-surface] > button[type="button"] {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--workspace-muted);
+  font-size: 13px;
+  line-height: 1.2;
+}
+.akfes-shell .contact-notice[data-surface] > button.contact-notice-find {
+  padding-inline: 12px;
+  background: var(--workspace-mint);
+  color: #132a25;
+  font-weight: 650;
+}
+.akfes-shell .contact-notice[data-surface] .contact-notice-dismiss:hover {
+  background: color-mix(in srgb, var(--workspace-text) 8%, transparent);
+  color: var(--workspace-text);
+}
+.akfes-shell .contact-notice[data-surface] .contact-notice-find:hover {
+  background: color-mix(in srgb, var(--workspace-mint) 84%, white);
+}
+.akfes-shell .contact-notice[data-surface] button:focus-visible {
+  outline: 2px solid var(--workspace-mint);
+  outline-offset: 2px;
+}

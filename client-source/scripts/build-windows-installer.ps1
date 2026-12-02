@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$ApplicationExe,
-    [string]$OutputDirectory = ""
+    [string]$OutputDirectory = "",
+    [System.IO.FileInfo[]]$RuntimeFiles
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,7 +20,12 @@ Copy-Item -LiteralPath $ApplicationExe -Destination (Join-Path $stage 'AKFES-Sec
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'installer-assets\install.ps1') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'installer-assets\uninstall.ps1') -Destination $stage
 $toolchainArchive = Join-Path $stage 'arduino-toolchain.tar.gz'
-& tar.exe -czf $toolchainArchive -C (Split-Path -Parent $toolchainSource) (Split-Path -Leaf $toolchainSource)
+if (-not $PSBoundParameters.ContainsKey('RuntimeFiles')) {
+    $RuntimeFiles = @(& (Join-Path $PSScriptRoot 'Get-AkfesWindowsRuntime.ps1') -ApplicationExe $ApplicationExe)
+}
+$archiveArgs = @('-czf', $toolchainArchive, '-C', (Split-Path -Parent $toolchainSource), (Split-Path -Leaf $toolchainSource))
+foreach ($file in $RuntimeFiles) { $archiveArgs += @('-C', $file.DirectoryName, $file.Name) }
+& tar.exe @archiveArgs
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $toolchainArchive -PathType Leaf)) { throw 'Offline Arduino toolchain packaging failed.' }
 
 $target = Join-Path ([IO.Path]::GetFullPath($OutputDirectory)) 'AKFES-Secure-Messenger-Setup.exe'
@@ -73,7 +79,7 @@ FILE2=uninstall.ps1
 FILE3=arduino-toolchain.tar.gz
 "@
 Set-Content -LiteralPath $sed -Value $sedText -Encoding ascii
-$builder = Start-Process -FilePath $IExpress -ArgumentList @('/N','/Q',$sed) -Wait -PassThru
+$builder = Start-Process -FilePath $IExpress -ArgumentList @('/N','/Q',('"' + $sed + '"')) -Wait -PassThru
 if ($builder.ExitCode -ne 0) { throw "IExpress failed (exit $($builder.ExitCode))." }
 if (-not (Test-Path -LiteralPath $iexpressTarget -PathType Leaf)) { throw 'Windows installer was not produced.' }
 Move-Item -LiteralPath $iexpressTarget -Destination $target -Force

@@ -4,6 +4,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::{Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -26,12 +27,18 @@ use akfes_core::{
     verify_identity_signature,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+#[cfg(not(target_os = "android"))]
 use keyring::Entry;
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
+
+#[cfg(target_os = "android")]
+mod android_file_save;
+#[cfg(target_os = "android")]
+mod android_identity;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -41,6 +48,17 @@ const SIGNED_PREKEY_MAX_AGE_SECS: i64 = 14 * 24 * 60 * 60;
 const SESSION_REKEY_MESSAGES: u32 = 32;
 const OUTBOUND_KEY_LIMIT: usize = 512;
 const PREVIOUS_SIGNED_LIMIT: usize = 3;
+const MAX_PLAINTEXT_FILE_BYTES: usize = 25 * 1024 * 1024;
+const MAX_ENCRYPTED_FILE_BYTES: usize = MAX_PLAINTEXT_FILE_BYTES + 16;
+static IDENTITY_LOCK: Mutex<()> = Mutex::new(());
+
+// Serialize the full read and write so concurrent commands keep each other's
+// ratchet, device binding, and trust updates.
+fn lock_identity() -> Result<MutexGuard<'static, ()>, String> {
+    IDENTITY_LOCK
+        .lock()
+        .map_err(|_| "이 기기의 암호화 상태를 사용할 수 없습니다.".to_owned())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,6 +136,7 @@ struct StoredIdentity {
     arduino_device_secrets: HashMap<String, String>,
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Serialize, Deserialize)]
 struct EncryptedStateBlob {
     nonce: String,
@@ -219,6 +238,7 @@ fn profile_username(profile: &str) -> Result<String, String> {
     }
     Ok(u)
 }
+#[cfg(not(target_os = "android"))]
 fn state_path(app: &AppHandle, profile: &str) -> Result<PathBuf, String> {
     let root = app
         .path()
@@ -227,6 +247,7 @@ fn state_path(app: &AppHandle, profile: &str) -> Result<PathBuf, String> {
     fs::create_dir_all(&root).map_err(|e| format!("Could not create app data directory: {e}"))?;
     Ok(root.join(format!("crypto-state-{}.bin", profile_hash(profile)?)))
 }
+#[cfg(not(target_os = "android"))]
 fn wrapping_entry(profile: &str) -> Result<Entry, String> {
     Entry::new(
         "AKFES-Secure-Messenger-WrappingKey-v2",
@@ -234,77 +255,111 @@ fn wrapping_entry(profile: &str) -> Result<Entry, String> {
     )
     .map_err(|e| format!("Could not open OS credential store: {e}"))
 }
-fn get_or_create_wrapping_key(profile: &str, state_exists: bool) -> Result<[u8; 32], String> {
+#[cfg(not(target_os = "android"))]
+fn get_or_create_wrapping_key(profile: &str, state_exists: bool) -> Result<Zeroizing<[u8; 32]>, String> {
     let entry = wrapping_entry(profile)?;
     match entry.get_password() {
-        Ok(v) => decode_fixed::<32>(&v, "wrapping key"),
-        Err(_) => {
-            if state_exists {
-                return Err(
-                    "Encrypted crypto state exists but its OS wrapping key is unavailable".into(),
-                );
-            }
-            let mut key = [0u8; 32];
-            OsRng.fill_bytes(&mut key);
+        Ok(password) => {
+            let password = Zeroizing::new(password);
+            decode_fixed::<32>(&password, "wrapping key").map(Zeroizing::new)
+        }
+        Err(keyring::Error::NoEntry) if !state_exists => {
+            let mut key = Zeroizing::new([0u8; 32]);
+            OsRng.try_fill_bytes(key.as_mut())
+                .map_err(|_| "Could not generate a device storage key")?;
+            let password = Zeroizing::new(BASE64.encode(&key[..]));
             entry
-                .set_password(&BASE64.encode(key))
+                .set_password(&password)
                 .map_err(|e| format!("Could not save wrapping key: {e}"))?;
             Ok(key)
         }
+        Err(keyring::Error::NoEntry) => Err(
+            "Encrypted crypto state exists but its OS wrapping key is unavailable".into(),
+        ),
+        Err(error) => Err(format!("Could not read OS credential store: {error}")),
     }
 }
+#[cfg(not(target_os = "android"))]
 fn legacy_identity_entry(username: &str) -> Result<Entry, String> {
     Entry::new("AKFES-Secure-Messenger", username)
         .map_err(|e| format!("Could not open legacy credential: {e}"))
 }
+#[cfg(not(target_os = "android"))]
 fn legacy_identity_path(app: &AppHandle, username: &str) -> Result<PathBuf, String> {
     let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
     Ok(root.join(format!("identity-{username}.json")))
 }
 
 fn decode_fixed<const N: usize>(value: &str, field: &str) -> Result<[u8; N], String> {
-    BASE64
-        .decode(value)
-        .map_err(|_| format!("Invalid base64 in {field}"))?
+    if value.len() > N.div_ceil(3) * 4 {
+        return Err(format!("{field} must contain exactly {N} bytes"));
+    }
+    let decoded = Zeroizing::new(
+        BASE64.decode(value).map_err(|_| format!("Invalid base64 in {field}"))?,
+    );
+    decoded.as_slice()
         .try_into()
         .map_err(|_| format!("{field} must contain exactly {N} bytes"))
 }
 
+#[cfg(not(target_os = "android"))]
+fn replace_identity_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut token = [0; 16];
+    OsRng.try_fill_bytes(&mut token)
+        .map_err(|_| std::io::Error::other("Could not name temporary crypto state"))?;
+    let temp = path.with_extension(format!("tmp-{}", hex::encode(token)));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = write_result.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(not(target_os = "android"))]
 fn write_identity(app: &AppHandle, profile: &str, identity: &StoredIdentity) -> Result<(), String> {
     let path = state_path(app, profile)?;
-    let mut key = get_or_create_wrapping_key(profile, path.exists())?;
-    let plaintext = serde_json::to_vec(identity)
-        .map_err(|e| format!("Could not serialize crypto state: {e}"))?;
+    let state_exists = path.try_exists().map_err(|e| format!("Could not check crypto state: {e}"))?;
+    let key = get_or_create_wrapping_key(profile, state_exists)?;
+    let plaintext = Zeroizing::new(serde_json::to_vec(identity)
+        .map_err(|e| format!("Could not serialize crypto state: {e}"))?);
     let (ct, nonce) = encrypt_aes_gcm_with_aad(&plaintext, &key, profile.as_bytes())
         .map_err(|e| format!("Could not encrypt crypto state: {e}"))?;
-    key.zeroize();
     let blob = EncryptedStateBlob {
         nonce: BASE64.encode(nonce.0),
         ciphertext: BASE64.encode(ct),
     };
     let bytes = serde_json::to_vec(&blob).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("Could not write crypto state: {e}"))?;
-    fs::rename(&tmp, &path)
+    replace_identity_file(&path, &bytes)
         .map_err(|e| format!("Could not atomically replace crypto state: {e}"))?;
     Ok(())
 }
+#[cfg(not(target_os = "android"))]
 fn load_identity_file(app: &AppHandle, profile: &str) -> Result<Option<StoredIdentity>, String> {
     let path = state_path(app, profile)?;
-    if !path.exists() {
-        return Ok(None);
-    }
-    let blob: EncryptedStateBlob =
-        serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("Invalid encrypted state: {e}"))?;
-    let mut key = get_or_create_wrapping_key(profile, true)?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Could not read crypto state: {error}")),
+    };
+    let blob: EncryptedStateBlob = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Invalid encrypted state: {e}"))?;
+    let key = get_or_create_wrapping_key(profile, true)?;
     let nonce = Nonce(decode_fixed::<12>(&blob.nonce, "state nonce")?);
     let ct = BASE64
         .decode(blob.ciphertext)
         .map_err(|_| "Invalid encrypted state".to_string())?;
-    let plain = decrypt_aes_gcm_with_aad(&ct, &nonce, &key, profile.as_bytes())
-        .map_err(|_| "Crypto state authentication failed".to_string())?;
-    key.zeroize();
+    let plain = Zeroizing::new(decrypt_aes_gcm_with_aad(&ct, &nonce, &key, profile.as_bytes())
+        .map_err(|_| "Crypto state authentication failed".to_string())?);
     Ok(Some(serde_json::from_slice(&plain).map_err(|e| {
         format!("Could not parse crypto state: {e}")
     })?))
@@ -351,11 +406,12 @@ fn create_identity() -> StoredIdentity {
         arduino_device_secrets: HashMap::new(),
     }
 }
-fn ensure_prekeys(identity: &mut StoredIdentity) {
+fn ensure_prekeys(identity: &mut StoredIdentity) -> bool {
+    let mut changed = false;
     let now = now_unix();
     let mut idsec = match decode_fixed::<32>(&identity.identity_secret, "identity secret") {
         Ok(v) => v,
-        Err(_) => return,
+        Err(_) => return false,
     };
     let id = IdentityKeyPair::from_secret_bytes(idsec);
     idsec.zeroize();
@@ -368,6 +424,7 @@ fn ensure_prekeys(identity: &mut StoredIdentity) {
         || identity.signed_prekey_signature.is_none()
         || signed_age >= SIGNED_PREKEY_MAX_AGE_SECS
     {
+        changed = true;
         if let (Some(key), Some(sig)) = (
             identity.signed_prekey.take(),
             identity.signed_prekey_signature.take(),
@@ -403,9 +460,11 @@ fn ensure_prekeys(identity: &mut StoredIdentity) {
         .max()
         .unwrap_or(999);
     if identity.next_one_time_prekey_id <= max {
-        identity.next_one_time_prekey_id = max + 1
+        identity.next_one_time_prekey_id = max + 1;
+        changed = true;
     }
     while identity.one_time_prekeys.len() < PREKEY_COUNT {
+        changed = true;
         let kp = X25519KeyPair::generate();
         let kid = identity.next_one_time_prekey_id;
         identity.next_one_time_prekey_id = identity.next_one_time_prekey_id.saturating_add(1);
@@ -416,38 +475,71 @@ fn ensure_prekeys(identity: &mut StoredIdentity) {
             created_at_unix: now,
         });
     }
+    changed
 }
+
+#[cfg(target_os = "android")]
+use android_identity::{load_identity_file, write_identity};
+
 fn load_or_create_identity(app: &AppHandle, profile: &str) -> Result<StoredIdentity, String> {
-    if let Some(mut v) = load_identity_file(app, profile)? {
-        ensure_prekeys(&mut v);
-        write_identity(app, profile, &v)?;
-        return Ok(v);
+    if let Some(mut identity) = load_identity_file(app, profile)? {
+        if ensure_prekeys(&mut identity) {
+            write_identity(app, profile, &identity)?;
+        }
+        return Ok(identity);
     }
-    // Migrate old OS-vault/plain-file state only for the matching account name.
+    initialize_identity(app, profile)
+}
+
+fn persist_initial_identity(
+    app: &AppHandle,
+    profile: &str,
+    mut identity: StoredIdentity,
+) -> Result<StoredIdentity, String> {
+    ensure_prekeys(&mut identity);
+    write_identity(app, profile, &identity)?;
+    Ok(identity)
+}
+
+#[cfg(target_os = "android")]
+fn initialize_identity(app: &AppHandle, profile: &str) -> Result<StoredIdentity, String> {
+    profile_username(profile)?;
+    persist_initial_identity(app, profile, create_identity())
+}
+
+#[cfg(not(target_os = "android"))]
+fn initialize_identity(app: &AppHandle, profile: &str) -> Result<StoredIdentity, String> {
     let username = profile_username(profile)?;
-    let mut migrated = None;
-    if let Ok(entry) = legacy_identity_entry(&username) {
-        if let Ok(content) = entry.get_password() {
-            if let Ok(v) = serde_json::from_str::<StoredIdentity>(&content) {
-                migrated = Some(v)
-            }
-        }
+    // Origin-less legacy Mac credentials belong to the SQLite installation.
+    // A new Docker profile must register its own device even if the handle matches.
+    #[cfg(all(target_os = "macos", feature = "local-macos"))]
+    if profile.starts_with("http://127.0.0.1:1425|") {
+        return persist_initial_identity(app, profile, create_identity());
     }
-    if migrated.is_none() {
-        let legacy = legacy_identity_path(app, &username)?;
-        if legacy.exists() {
-            let content = fs::read_to_string(&legacy).map_err(|e| e.to_string())?;
-            migrated = Some(
-                serde_json::from_str(&content)
-                    .map_err(|e| format!("Could not parse legacy identity: {e}"))?,
-            );
-            let _ = fs::remove_file(legacy);
+    match legacy_identity_entry(&username)?.get_password() {
+        Ok(content) => {
+            let content = Zeroizing::new(content);
+            let identity = serde_json::from_str(&content)
+                .map_err(|error| format!("Could not parse legacy credential: {error}"))?;
+            return persist_initial_identity(app, profile, identity);
         }
+        Err(keyring::Error::NoEntry) => {}
+        Err(error) => return Err(format!("Could not read legacy credential: {error}")),
     }
-    let mut v = migrated.unwrap_or_else(create_identity);
-    ensure_prekeys(&mut v);
-    write_identity(app, profile, &v)?;
-    Ok(v)
+    let legacy = legacy_identity_path(app, &username)?;
+    let content = match fs::read_to_string(&legacy) {
+        Ok(content) => Zeroizing::new(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return persist_initial_identity(app, profile, create_identity());
+        }
+        Err(error) => return Err(format!("Could not read legacy identity: {error}")),
+    };
+    let identity = serde_json::from_str(&content)
+        .map_err(|error| format!("Could not parse legacy identity: {error}"))?;
+    // Leave the legacy file intact if persistence fails.
+    let persisted = persist_initial_identity(app, profile, identity)?;
+    let _ = fs::remove_file(legacy);
+    Ok(persisted)
 }
 
 fn public_identity(stored: &StoredIdentity) -> Result<PublicIdentity, String> {
@@ -518,7 +610,7 @@ fn safety_for(stored: &StoredIdentity, remote: &str) -> Result<String, String> {
         &PublicKeyBytes(decode_fixed::<32>(remote, "peer identity")?),
     ))
 }
-fn require_stable_peer(
+fn require_verified_peer(
     stored: &StoredIdentity,
     user: &str,
     device: &str,
@@ -530,6 +622,9 @@ fn require_stable_peer(
         .ok_or("Peer identity has not been verified")?;
     if rec.identity_public_key != identity {
         return Err("Peer identity changed; sending is blocked until re-verification".into());
+    }
+    if !rec.verified {
+        return Err("Safety Number verification is required before sending".into());
     }
     Ok(())
 }
@@ -681,19 +776,25 @@ fn ratchet_id(conversation: &str, local: &str, remote: &str) -> String {
 fn session_ratchet_id(pair: &str, session_id: &str) -> String {
     format!("{pair}|{session_id}")
 }
-fn migrate_legacy_ratchet(stored: &mut StoredIdentity, pair: &str) {
-    if stored.outbound_sessions.contains_key(pair) {
-        return;
+fn active_outbound_ratchet<'a>(stored: &'a StoredIdentity, pair: &str) -> Option<&'a StoredRatchet> {
+    match stored.outbound_sessions.get(pair) {
+        Some(id) if id.is_empty() => None,
+        Some(id) => stored.ratchets.get(&session_ratchet_id(pair, id)),
+        None => stored.ratchets.get(pair).filter(|ratchet| !ratchet.session_id.is_empty()),
     }
+}
+fn migrate_legacy_ratchet(stored: &mut StoredIdentity, pair: &str) {
     if let Some(legacy) = stored.ratchets.remove(pair) {
         if !legacy.session_id.is_empty() {
             let session_id = legacy.session_id.clone();
             stored
                 .ratchets
-                .insert(session_ratchet_id(pair, &session_id), legacy);
+                .entry(session_ratchet_id(pair, &session_id))
+                .or_insert(legacy);
             stored
                 .outbound_sessions
-                .insert(pair.to_string(), session_id);
+                .entry(pair.to_string())
+                .or_insert(session_id);
         }
     }
 }
@@ -784,33 +885,37 @@ fn remember_inbound(stored: &mut StoredIdentity, key_id: String, key: &MessageKe
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn ensure_device_identity(app: AppHandle, profile: String) -> Result<PublicIdentity, String> {
+    let _identity_guard = lock_identity()?;
     public_identity(&load_or_create_identity(&app, &profile)?)
 }
-#[tauri::command]
+#[tauri::command(async)]
 fn ensure_e2ee_bundle(app: AppHandle, profile: String) -> Result<E2eeBundle, String> {
+    let _identity_guard = lock_identity()?;
     bundle(&load_or_create_identity(&app, &profile)?)
 }
-#[tauri::command]
+#[tauri::command(async)]
 fn bind_server_device(
     app: AppHandle,
     profile: String,
     server_device_id: String,
 ) -> Result<(), String> {
+    let _identity_guard = lock_identity()?;
     let mut s = load_or_create_identity(&app, &profile)?;
     s.server_device_id = Some(server_device_id);
     write_identity(&app, &profile, &s)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn clear_server_device_binding(app: AppHandle, profile: String) -> Result<(), String> {
+    let _identity_guard = lock_identity()?;
     let mut s = load_or_create_identity(&app, &profile)?;
     s.server_device_id = None;
     write_identity(&app, &profile, &s)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn peer_identity_status(
     app: AppHandle,
     profile: String,
@@ -820,6 +925,7 @@ fn peer_identity_status(
     device_public_key: String,
     device_key_signature: String,
 ) -> Result<PeerIdentityStatus, String> {
+    let _identity_guard = lock_identity()?;
     verify_device_binding(
         &identity_public_key,
         &device_public_key,
@@ -859,7 +965,7 @@ fn peer_identity_status(
     };
     Ok(result)
 }
-#[tauri::command]
+#[tauri::command(async)]
 fn verify_peer_identity(
     app: AppHandle,
     profile: String,
@@ -870,6 +976,7 @@ fn verify_peer_identity(
     device_key_signature: String,
     confirmed_safety_number: String,
 ) -> Result<PeerIdentityStatus, String> {
+    let _identity_guard = lock_identity()?;
     verify_device_binding(
         &identity_public_key,
         &device_public_key,
@@ -899,7 +1006,7 @@ fn verify_peer_identity(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn has_ratchet_session(
     app: AppHandle,
     profile: String,
@@ -907,19 +1014,35 @@ fn has_ratchet_session(
     local_device_id: String,
     remote_device_id: String,
 ) -> Result<bool, String> {
+    let _identity_guard = lock_identity()?;
     let s = load_or_create_identity(&app, &profile)?;
     let pair = ratchet_id(&conversation_id, &local_device_id, &remote_device_id);
-    let active = s
-        .outbound_sessions
-        .get(&pair)
-        .and_then(|sid| s.ratchets.get(&session_ratchet_id(&pair, sid)))
-        .or_else(|| s.ratchets.get(&pair));
-    Ok(active
-        .map(|r| r.send_count < SESSION_REKEY_MESSAGES)
-        .unwrap_or(false))
+    Ok(active_outbound_ratchet(&s, &pair).is_some_and(|r| r.send_count < SESSION_REKEY_MESSAGES))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
+fn retire_outbound_ratchet_session(
+    app: AppHandle,
+    profile: String,
+    conversation_id: String,
+    local_device_id: String,
+    remote_device_id: String,
+    session_id: String,
+) -> Result<(), String> {
+    let _identity_guard = lock_identity()?;
+    let Some(mut stored) = load_identity_file(&app, &profile)? else { return Ok(()); };
+    let pair = ratchet_id(&conversation_id, &local_device_id, &remote_device_id);
+    if !active_outbound_ratchet(&stored, &pair).is_some_and(|ratchet| ratchet.session_id == session_id) {
+        return Ok(());
+    }
+    migrate_legacy_ratchet(&mut stored, &pair);
+    // An empty pointer prevents a legacy fallback or an old inbound message
+    // from reinstating the retired sender. History keys remain available.
+    stored.outbound_sessions.insert(pair, String::new());
+    write_identity(&app, &profile, &stored)
+}
+
+#[tauri::command(async)]
 fn encrypt_text_with_ratchet(
     app: AppHandle,
     profile: String,
@@ -937,28 +1060,20 @@ fn encrypt_text_with_ratchet(
     remote_device_id: String,
     logical_message_id: String,
     message_type: String,
-    trusted_own_device: Option<bool>,
 ) -> Result<serde_json::Value, String> {
+    let _identity_guard = lock_identity()?;
     verify_device_binding(
         &peer_identity_public_key,
         &peer_device_public_key,
         &peer_device_key_signature,
     )?;
     let mut s = load_or_create_identity(&app, &profile)?;
-    if !trusted_own_device.unwrap_or(false) {
-        require_stable_peer(
-            &s,
-            &peer_user_id,
-            &remote_device_id,
-            &peer_identity_public_key,
-        )?;
-        if message_type.starts_with("secret_") {
-            let record = s.peer_identities.get(&peer_key(&peer_user_id, &remote_device_id));
-            if !record.map(|value| value.verified).unwrap_or(false) {
-                return Err("Secret messages require Safety Number verification".into());
-            }
-        }
-    }
+    require_verified_peer(
+        &s,
+        &peer_user_id,
+        &remote_device_id,
+        &peer_identity_public_key,
+    )?;
     let rid = ratchet_id(&conversation_id, &local_device_id, &remote_device_id);
     migrate_legacy_ratchet(&mut s, &rid);
     let active_key = s
@@ -1045,7 +1160,7 @@ fn encrypt_text_with_ratchet(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn decrypt_text_with_ratchet(
     app: AppHandle,
     profile: String,
@@ -1063,6 +1178,7 @@ fn decrypt_text_with_ratchet(
     logical_message_id: String,
     message_type: String,
 ) -> Result<String, String> {
+    let _identity_guard = lock_identity()?;
     if ratchet_session_id.len() < 16
         || ratchet_session_id.len() > 64
         || !ratchet_session_id
@@ -1140,7 +1256,7 @@ fn decrypt_text_with_ratchet(
     String::from_utf8(plain).map_err(|_| "Decrypted message is not UTF-8".into())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn decrypt_own_sent_ratchet(
     app: AppHandle,
     profile: String,
@@ -1154,6 +1270,7 @@ fn decrypt_own_sent_ratchet(
     logical_message_id: String,
     message_type: String,
 ) -> Result<String, String> {
+    let _identity_guard = lock_identity()?;
     let s = load_or_create_identity(&app, &profile)?;
     let id = format!(
         "{}:{}:{}:{}:{}",
@@ -1186,12 +1303,13 @@ fn decrypt_own_sent_ratchet(
     String::from_utf8(p).map_err(|_| "Decrypted message is not UTF-8".into())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn consume_local_one_time_prekey(
     app: AppHandle,
     profile: String,
     key_id: u32,
 ) -> Result<E2eeBundle, String> {
+    let _identity_guard = lock_identity()?;
     let mut s = load_or_create_identity(&app, &profile)?;
     s.one_time_prekeys.retain(|k| k.key_id != key_id);
     ensure_prekeys(&mut s);
@@ -1199,40 +1317,54 @@ fn consume_local_one_time_prekey(
     bundle(&s)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn encrypt_file_bytes(plaintext_b64: String) -> Result<EncryptedFilePayload, String> {
-    const MAX: usize = 25 * 1024 * 1024;
-    let p = BASE64
-        .decode(plaintext_b64)
-        .map_err(|_| "Invalid file base64".to_string())?;
-    if p.len() > MAX {
+    let plaintext_b64 = Zeroizing::new(plaintext_b64);
+    if plaintext_b64.len() > MAX_PLAINTEXT_FILE_BYTES.div_ceil(3) * 4 {
         return Err("File exceeds 25 MiB".into());
     }
-    let e = akfes_core::encrypt_file(&p).map_err(|x| x.to_string())?;
+    let plaintext = Zeroizing::new(
+        BASE64.decode(plaintext_b64.as_bytes())
+            .map_err(|_| "Invalid file base64".to_string())?,
+    );
+    drop(plaintext_b64);
+    if plaintext.len() > MAX_PLAINTEXT_FILE_BYTES {
+        return Err("File exceeds 25 MiB".into());
+    }
+    let mut encrypted = akfes_core::encrypt_file(&plaintext).map_err(|e| e.to_string())?;
+    let file_key = BASE64.encode(encrypted.file_key);
+    encrypted.file_key.zeroize();
     Ok(EncryptedFilePayload {
-        ciphertext: BASE64.encode(e.ciphertext),
-        nonce: BASE64.encode(e.nonce.0),
-        file_key: BASE64.encode(e.file_key),
-        sha256: BASE64.encode(e.sha256),
-        plaintext_size: p.len(),
+        ciphertext: BASE64.encode(encrypted.ciphertext),
+        nonce: BASE64.encode(encrypted.nonce.0),
+        file_key,
+        sha256: BASE64.encode(encrypted.sha256),
+        plaintext_size: plaintext.len(),
     })
 }
-#[tauri::command]
+#[tauri::command(async)]
 fn decrypt_file_bytes(args: DecryptFileArgs) -> Result<DecryptedFilePayload, String> {
+    if args.ciphertext_b64.len() > MAX_ENCRYPTED_FILE_BYTES.div_ceil(3) * 4 {
+        return Err("Encrypted file exceeds the size limit".into());
+    }
     let ct = BASE64
         .decode(args.ciphertext_b64)
         .map_err(|_| "Invalid ciphertext".to_string())?;
+    if ct.len() > MAX_ENCRYPTED_FILE_BYTES {
+        return Err("Encrypted file exceeds the size limit".into());
+    }
     let n = Nonce(decode_fixed::<12>(&args.nonce_b64, "file nonce")?);
-    let k = decode_fixed::<32>(&args.file_key_b64, "file key")?;
+    let encoded_key = Zeroizing::new(args.file_key_b64);
+    let k = Zeroizing::new(decode_fixed::<32>(&encoded_key, "file key")?);
     let h = decode_fixed::<32>(&args.sha256_b64, "sha256")?;
-    let p = akfes_core::decrypt_file(&ct, &n, &k, &h)
-        .map_err(|_| "File authentication or integrity verification failed".to_string())?;
+    let p = Zeroizing::new(akfes_core::decrypt_file(&ct, &n, &k, &h)
+        .map_err(|_| "File authentication or integrity verification failed".to_string())?);
     Ok(DecryptedFilePayload {
-        plaintext_b64: BASE64.encode(p),
+        plaintext_b64: BASE64.encode(p.as_slice()),
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn sign_device_proof(
     app: AppHandle,
     profile: String,
@@ -1241,6 +1373,7 @@ fn sign_device_proof(
     nonce: String,
     device_id: String,
 ) -> Result<String, String> {
+    let _identity_guard = lock_identity()?;
     let s = load_or_create_identity(&app, &profile)?;
     let mut sec = decode_fixed::<32>(&s.identity_secret, "identity secret")?;
     let id = IdentityKeyPair::from_secret_bytes(sec);
@@ -1250,13 +1383,14 @@ fn sign_device_proof(
     Ok(BASE64.encode(id.sign(msg.as_bytes()).map_err(|e| e.to_string())?))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn sign_secret_gate(
     app: AppHandle,
     profile: String,
     device_id: String,
     public_key: String,
 ) -> Result<String, String> {
+    let _identity_guard = lock_identity()?;
     let s = load_or_create_identity(&app, &profile)?;
     let mut sec = decode_fixed::<32>(&s.identity_secret, "identity secret")?;
     let id = IdentityKeyPair::from_secret_bytes(sec);
@@ -1280,8 +1414,9 @@ fn verify_secret_gate(
     Ok(true)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn sign_call_signal(app: AppHandle, profile: String, payload: String) -> Result<String, String> {
+    let _identity_guard = lock_identity()?;
     if payload.len() > 16_000 { return Err("Call signal is too large".to_string()); }
     let s = load_or_create_identity(&app, &profile)?;
     let mut sec = decode_fixed::<32>(&s.identity_secret, "identity secret")?;
@@ -1682,7 +1817,9 @@ fn find_arduino_cli(app: &AppHandle) -> Result<(PathBuf, Option<PathBuf>), Strin
 }
 
 fn hidden_command(program: &Path) -> Command {
-    let mut command = Command::new(program);
+    let command = Command::new(program);
+    #[cfg(windows)]
+    let mut command = command;
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
     command
@@ -1810,18 +1947,12 @@ fn provision_local_arduino_impl(
         device_secret.zeroize();
         return Err(format!("Firmware uploaded but verification failed: {error}"));
     }
-    let mut identity = match load_or_create_identity(app, profile) {
-        Ok(identity) => identity,
-        Err(error) => {
-            let _ = fs::remove_file(sketch_dir.join("AKFES_Device_Authenticator.ino"));
-            device_secret.zeroize();
-            return Err(error);
-        }
-    };
-    identity
-        .arduino_device_secrets
-        .insert(device_id.clone(), device_secret.clone());
-    if let Err(error) = write_identity(app, profile, &identity) {
+    let persisted = lock_identity().and_then(|_guard| {
+        let mut identity = load_or_create_identity(app, profile)?;
+        identity.arduino_device_secrets.insert(device_id.clone(), device_secret.clone());
+        write_identity(app, profile, &identity)
+    });
+    if let Err(error) = persisted {
         let _ = fs::remove_file(sketch_dir.join("AKFES_Device_Authenticator.ino"));
         device_secret.zeroize();
         return Err(error);
@@ -1861,7 +1992,10 @@ fn upgrade_local_arduino_keypad(
     if !valid_device_id(&canonical_device_id) {
         return Err("The server device ID is invalid.".into());
     }
-    let identity = load_or_create_identity(&app, &profile)?;
+    let identity = {
+        let _guard = lock_identity()?;
+        load_or_create_identity(&app, &profile)?
+    };
     let mut device_secret = if let Some(secret) = identity.arduino_device_secrets.get(&canonical_device_id) {
         secret.clone()
     } else {
@@ -2037,10 +2171,11 @@ fn arduino_enroll_pin(port: String) -> Result<String, String> {
 #[cfg(test)]
 mod arduino_response_tests {
     use super::{
-        arduino_board_for_usb, arduino_challenge, parse_arduino_pin_key_line,
+        arduino_board_for_usb, arduino_challenge, create_identity, parse_arduino_pin_key_line,
         parse_arduino_response_line, retry_same_arduino_connection, retryable_arduino_error,
-        session_ratchet_id, store_ratchet_session, valid_device_id, validate_keypad_config,
-        ArduinoKeypadConfig, PreKeyPublic, StoredIdentity, StoredRatchet,
+        require_verified_peer, session_ratchet_id, store_ratchet_session, valid_device_id,
+        validate_keypad_config, ArduinoKeypadConfig, PeerTrustRecord, PreKeyPublic,
+        StoredIdentity, StoredRatchet,
     };
     use std::collections::HashMap;
 
@@ -2057,6 +2192,24 @@ mod arduino_response_tests {
         assert_eq!(value["public_key"], "AA==");
         assert!(value.get("keyId").is_none());
         assert!(value.get("publicKey").is_none());
+    }
+
+    #[test]
+    fn peer_must_be_explicitly_verified_before_sending() {
+        let mut identity = create_identity();
+        identity.peer_identities.insert(
+            "peer:device".into(),
+            PeerTrustRecord {
+                identity_public_key: "identity".into(),
+                verified: false,
+                safety_number: "0000".into(),
+                verified_at_unix: None,
+            },
+        );
+        assert!(require_verified_peer(&identity, "peer", "device", "identity").is_err());
+        identity.peer_identities.get_mut("peer:device").unwrap().verified = true;
+        assert!(require_verified_peer(&identity, "peer", "device", "identity").is_ok());
+        assert!(require_verified_peer(&identity, "peer", "device", "changed").is_err());
     }
 
     #[test]
@@ -2220,9 +2373,46 @@ mod arduino_response_tests {
     }
 }
 
+/// Only this Mac's explicitly built local app can execute the fixed startup
+/// script. No path or shell text is accepted from the webview.
+#[tauri::command]
+async fn start_local_backend() -> Result<String, String> {
+    #[cfg(all(target_os = "macos", feature = "local-macos"))]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            let root = Path::new(env!("AKFES_MACOS_WORKSPACE"));
+            let output = Command::new("/usr/bin/python3")
+                .arg(root.join("scripts/local_docker.py"))
+                .args(["start", "--no-browser", "--local-only", "--port", "1425"])
+                .current_dir(root)
+                .stdin(std::process::Stdio::null())
+                .output().map_err(|_| "로컬 서버를 시작하지 못했습니다. 프로젝트 폴더를 확인하세요.".to_string())?;
+            if !output.status.success() {
+                // Startup output can contain private local configuration.
+                let diagnostic = String::from_utf8_lossy(&output.stderr);
+                if diagnostic.contains("일시정지") {
+                    return Err("Docker Desktop이 일시정지돼 있습니다. 고래 메뉴에서 Resume을 누른 뒤 다시 연결하세요.".into());
+                }
+                return Err("공유 서버를 준비하지 못했습니다. Mac의 ‘AKFES 서버 열기.command’에서 서버 상태를 확인한 뒤 다시 연결하세요.".into());
+            }
+            let invite = fs::read_to_string(root.join(".akfes-docker/akfes-mac-local/invite-code.txt"))
+                .map_err(|_| "로컬 가입 설정을 읽지 못했습니다.".to_string())?;
+            Ok(invite.trim().to_string())
+        }).await.map_err(|_| "로컬 서버 준비가 중단되었습니다.".to_string())?
+    }
+    #[cfg(not(all(target_os = "macos", feature = "local-macos")))]
+    { Err("이 빌드는 로컬 서버 자동 시작을 지원하지 않습니다.".into()) }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = builder
+        .plugin(android_identity::plugin())
+        .plugin(android_file_save::init());
+
+    builder
         .invoke_handler(tauri::generate_handler![
             ensure_device_identity,
             ensure_e2ee_bundle,
@@ -2234,18 +2424,28 @@ pub fn run() {
             decrypt_text_with_ratchet,
             decrypt_own_sent_ratchet,
             has_ratchet_session,
+            retire_outbound_ratchet_session,
             consume_local_one_time_prekey,
             encrypt_file_bytes,
             decrypt_file_bytes,
+            #[cfg(target_os = "android")]
+            android_file_save::save_android_document,
             sign_device_proof,
+            #[cfg(not(target_os = "android"))]
+            start_local_backend,
             sign_secret_gate,
             verify_secret_gate,
             sign_call_signal,
             verify_call_signal,
+            #[cfg(not(target_os = "android"))]
             list_arduino_ports,
+            #[cfg(not(target_os = "android"))]
             provision_local_arduino,
+            #[cfg(not(target_os = "android"))]
             upgrade_local_arduino_keypad,
+            #[cfg(not(target_os = "android"))]
             arduino_challenge,
+            #[cfg(not(target_os = "android"))]
             arduino_enroll_pin
         ])
         .run(tauri::generate_context!())

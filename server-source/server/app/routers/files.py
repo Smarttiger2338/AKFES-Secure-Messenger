@@ -3,7 +3,7 @@ from datetime import datetime,timedelta,timezone
 from pathlib import Path
 from fastapi import APIRouter,Depends,File,HTTPException,Query,UploadFile
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func,select
+from sqlalchemy import and_,case,delete,func,or_,select,update
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 from app.core.config import settings
@@ -13,28 +13,64 @@ from app.core.roles import require_control_plane
 from app.core.security import get_current_user
 from app.models.device import Device
 from app.models.file import EncryptedFile
+from app.models.user import User
 from app.services.conversation_policy import require_conversation_access
-router=APIRouter();_upload_slots=asyncio.Semaphore(2)
+router=APIRouter();_upload_slots=asyncio.Semaphore(2);_quota_admission_lock=asyncio.Lock()
 
-async def _user_usage(db,user_id):
-    states=('pending','ready')
-    total=(await db.execute(select(func.coalesce(func.sum(EncryptedFile.size_bytes),0)).join(Device,Device.device_id==EncryptedFile.sender_device_id).where(Device.user_id==user_id,EncryptedFile.storage_state.in_(states)))).scalar_one()
-    since=datetime.now(timezone.utc)-timedelta(days=1)
-    daily=(await db.execute(select(func.coalesce(func.sum(EncryptedFile.size_bytes),0)).join(Device,Device.device_id==EncryptedFile.sender_device_id).where(Device.user_id==user_id,EncryptedFile.created_at>=since,EncryptedFile.storage_state.in_(states)))).scalar_one()
-    return int(total or 0),int(daily or 0)
+async def _user_usage(db: AsyncSession, user_id: str) -> tuple[int, int]:
+    since = datetime.now(timezone.utc) - timedelta(days=1)
+    # A successful upload costs its actual byte size once for 24 hours. A
+    # discarded file stops occupying storage when its blob has been removed.
+    stored = EncryptedFile.storage_state.in_(('pending', 'ready', 'discarding'))
+    recent = EncryptedFile.created_at >= since
+    usage = select(
+        func.coalesce(func.sum(case((stored, EncryptedFile.size_bytes), else_=0)), 0),
+        func.coalesce(func.sum(case((recent, EncryptedFile.size_bytes), else_=0)), 0),
+    ).join(Device, Device.device_id == EncryptedFile.sender_device_id).where(
+        Device.user_id == user_id, or_(stored, recent)
+    )
+    total, daily = (await db.execute(usage)).one()
+    return int(total), int(daily)
 
-async def cleanup_stale_pending(db:AsyncSession)->None:
-    cutoff=datetime.now(timezone.utc)-timedelta(hours=1)
-    rows=list((await db.execute(select(EncryptedFile).where(EncryptedFile.storage_state=='pending',EncryptedFile.created_at<cutoff).limit(100))).scalars().all())
-    base=Path(settings.FILES_DIR).resolve()
+
+def _discard_path(row: EncryptedFile) -> Path | None:
+    base = Path(settings.FILES_DIR).resolve()
+    if row.stored_name != f'{row.id}.akfenc':
+        return None
+    path = (base / row.stored_name).resolve()
+    return path if path.parent == base else None
+
+
+async def _finish_discards(db: AsyncSession, rows: list[EncryptedFile]) -> None:
     for row in rows:
-        # stored_name is server generated; still verify it before deletion so a
-        # corrupted DB row cannot escape the encrypted-file directory.
-        if row.stored_name==f'{row.id}.akfenc':
-            path=(base/row.stored_name).resolve()
-            if path.parent==base:await run_in_threadpool(lambda p=path:p.unlink(missing_ok=True))
-        await db.delete(row)
-    if rows:await db.flush()
+        path = _discard_path(row)
+        if path is not None:
+            await run_in_threadpool(path.unlink, missing_ok=True)
+    ids = [row.id for row in rows]
+    await db.execute(update(EncryptedFile).where(
+        EncryptedFile.id.in_(ids), EncryptedFile.storage_state == 'discarding'
+    ).values(storage_state='discarded', sha256_hex=None))
+    await db.commit()
+
+
+async def cleanup_stale_pending(db: AsyncSession) -> None:
+    now = datetime.now(timezone.utc)
+    expired = and_(EncryptedFile.storage_state == 'pending',
+                   EncryptedFile.created_at < now - timedelta(hours=1))
+    # A prior worker may have stopped after claiming the row or unlinking the
+    # blob. Both operations below are safe to retry.
+    needs_unlink = or_(expired, EncryptedFile.storage_state == 'discarding')
+    candidates = select(EncryptedFile.id).where(needs_unlink).limit(100)
+    rows = list((await db.scalars(update(EncryptedFile).where(
+        EncryptedFile.id.in_(candidates), needs_unlink
+    ).values(storage_state='discarding').returning(EncryptedFile))).all())
+    await db.execute(delete(EncryptedFile).where(
+        EncryptedFile.storage_state == 'discarded',
+        EncryptedFile.created_at < now - timedelta(days=1),
+    ).execution_options(synchronize_session='fetch'))
+    await db.commit()
+    if rows:
+        await _finish_discards(db, rows)
 
 @router.post('',status_code=201)
 async def upload_encrypted_file(conversation_id:str=Query(...,min_length=36,max_length=36),upload:UploadFile=File(...),current:tuple=Depends(get_current_user),db:AsyncSession=Depends(get_db)):
@@ -63,15 +99,38 @@ async def upload_encrypted_file(conversation_id:str=Query(...,min_length=36,max_
                     digest.update(chunk);await run_in_threadpool(output.write,chunk)
                 await run_in_threadpool(output.flush);await run_in_threadpool(os.fsync,output.fileno())
             finally:await run_in_threadpool(output.close)
-        row=EncryptedFile(id=file_id,conversation_id=conversation_id,sender_device_id=device.device_id,stored_name=stored,size_bytes=total,sha256_hex=digest.hexdigest(),storage_state='pending')
-        db.add(row);await db.flush();await run_in_threadpool(os.replace,temp,dest);await db.commit()
+        async with _quota_admission_lock:
+            if db.get_bind().dialect.name == 'sqlite':
+                # SQLite reserves writes database-wide. Take the reservation
+                # before reading usage so another worker cannot admit the same bytes.
+                await db.execute(update(User).where(User.id == user.id).values(id=User.id))
+            else:
+                await db.execute(select(User.id).where(User.id == user.id).with_for_update())
+            current_total,current_daily=await _user_usage(db,user.id)
+            if current_total+total>settings.FILE_USER_QUOTA_BYTES or current_daily+total>settings.FILE_DAILY_UPLOAD_BYTES:
+                raise HTTPException(413,'Encrypted file exceeds configured quota')
+            free=await run_in_threadpool(lambda:shutil.disk_usage(settings.FILES_DIR).free)
+            if free<settings.FILE_MIN_FREE_BYTES+total:raise HTTPException(507,'File storage is temporarily unavailable')
+            row=EncryptedFile(id=file_id,conversation_id=conversation_id,sender_device_id=device.device_id,stored_name=stored,size_bytes=total,sha256_hex=digest.hexdigest(),storage_state='pending',created_at=datetime.now(timezone.utc))
+            db.add(row);await db.flush();await run_in_threadpool(os.replace,temp,dest);await db.commit()
         return {'file_id':file_id,'size_bytes':total,'sha256':row.sha256_hex}
     except Exception:
-        await run_in_threadpool(lambda:temp.unlink(missing_ok=True));await run_in_threadpool(lambda:dest.unlink(missing_ok=True))
+        await run_in_threadpool(lambda:temp.unlink(missing_ok=True))
         try:
-            await db.rollback();existing=(await db.execute(select(EncryptedFile).where(EncryptedFile.id==file_id))).scalar_one_or_none()
-            if existing is not None and existing.storage_state!='ready':await db.delete(existing);await db.commit()
-        except Exception:await db.rollback()
+            await db.rollback()
+            existing=(await db.execute(update(EncryptedFile).where(
+                EncryptedFile.id==file_id,EncryptedFile.storage_state=='pending'
+            ).values(storage_state='discarding').returning(EncryptedFile))).scalar_one_or_none()
+            if existing is not None:
+                await db.commit()
+                await _finish_discards(db, [existing])
+            else:
+                preserved=(await db.execute(select(EncryptedFile.id).where(EncryptedFile.id==file_id))).scalar_one_or_none()
+                if preserved is None:await run_in_threadpool(lambda:dest.unlink(missing_ok=True))
+        except Exception:
+            # Preserve the blob when the database outcome is ambiguous. An
+            # orphan is recoverable; a committed message with no blob is not.
+            await db.rollback()
         raise
     finally:await upload.close()
 
@@ -86,17 +145,21 @@ async def discard_pending_file(file_id:str,current:tuple=Depends(get_current_use
     require_control_plane()
     if not settings.FILES_ENABLED:raise HTTPException(503,'File service is not enabled on this node')
     _,device=current
-    row=(await db.execute(select(EncryptedFile).where(
-        EncryptedFile.id==file_id,EncryptedFile.sender_device_id==device.device_id
-    ))).scalar_one_or_none()
-    if row is None:return None
-    if row.storage_state!='pending':raise HTTPException(409,'Committed encrypted files cannot be discarded')
-    base=Path(settings.FILES_DIR).resolve()
-    if row.stored_name!=f'{row.id}.akfenc':raise HTTPException(409,'Encrypted file metadata is invalid')
-    path=(base/row.stored_name).resolve()
-    if path.parent!=base:raise HTTPException(409,'Encrypted file path is invalid')
-    await run_in_threadpool(lambda:path.unlink(missing_ok=True))
-    await db.delete(row);await db.commit()
+    row=(await db.execute(update(EncryptedFile).where(
+        EncryptedFile.id==file_id,EncryptedFile.sender_device_id==device.device_id,EncryptedFile.storage_state=='pending'
+    ).values(storage_state='discarding').returning(EncryptedFile))).scalar_one_or_none()
+    if row is None:
+        existing = (await db.execute(select(EncryptedFile).where(
+            EncryptedFile.id == file_id, EncryptedFile.sender_device_id == device.device_id
+        ))).scalar_one_or_none()
+        if existing is None or existing.storage_state == 'discarded':return None
+        if existing.storage_state != 'discarding':
+            raise HTTPException(409,'Committed encrypted files cannot be discarded')
+        row = existing
+    if _discard_path(row) is None:
+        raise HTTPException(409, 'Encrypted file metadata is invalid')
+    await db.commit()
+    await _finish_discards(db, [row])
     return None
 
 @router.get('/{file_id}')

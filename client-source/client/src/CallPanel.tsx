@@ -55,7 +55,10 @@ export function CallPanel({ session, conversations, socket, notify }: {
   const signalQueue = useRef<Promise<void>>(Promise.resolve());
   const mountedRef = useRef(true);
   const expectedRemoteDevices = useRef<Set<string>>(new Set());
+  const starting = useRef(false);
   const rejectedRemoteDevices = useRef<Set<string>>(new Set());
+  const localDescriptionSent = useRef(false);
+  const localIce = useRef<RTCIceCandidateInit[]>([]);
 
   useEffect(() => { callRef.current = call; }, [call]);
   useEffect(() => {
@@ -90,6 +93,8 @@ export function CallPanel({ session, conversations, socket, notify }: {
     local.current = null;
     remote.current = null;
     queuedIce.current = [];
+    localIce.current = [];
+    localDescriptionSent.current = false;
     expectedRemoteDevices.current.clear();
     rejectedRemoteDevices.current.clear();
     setMuted(false);
@@ -141,6 +146,17 @@ export function CallPanel({ session, conversations, socket, notify }: {
     });
   }
 
+  async function sendIce(active: ActiveCall, candidate: RTCIceCandidateInit) {
+    if (callRef.current?.callId !== active.callId) return;
+    await send({ type: "call_ice", conversation_id: active.conversation.conversation_id,
+      call_id: active.callId, candidate, target_device_id: callRef.current.remoteDeviceId || undefined });
+  }
+  async function flushLocalIce(active: ActiveCall) {
+    if (callRef.current?.callId !== active.callId) return;
+    localDescriptionSent.current = true;
+    for (const candidate of localIce.current.splice(0)) await sendIce(active, candidate);
+  }
+
   function createPeer(active: ActiveCall) {
     const pc = new RTCPeerConnection(rtcConfig);
     peer.current = pc;
@@ -152,13 +168,10 @@ export function CallPanel({ session, conversations, socket, notify }: {
       if (remoteVideo.current) remoteVideo.current.srcObject = remote.current;
     };
     pc.onicecandidate = event => {
-      if (event.candidate) void send({
-        type: "call_ice",
-        conversation_id: active.conversation.conversation_id,
-        call_id: active.callId,
-        candidate: event.candidate.toJSON(),
-        target_device_id: callRef.current?.remoteDeviceId || undefined,
-      }).catch(error => notify(`통화 네트워크 정보 전송 실패: ${String(error)}`));
+      if (!event.candidate || callRef.current?.callId !== active.callId) return;
+      const candidate = event.candidate.toJSON();
+      if (!localDescriptionSent.current) { if (localIce.current.length < 256) localIce.current.push(candidate); return; }
+      void sendIce(active, candidate).catch(error => notify(`통화 네트워크 정보 전송 실패: ${String(error)}`));
     };
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === "connected") {
@@ -171,9 +184,12 @@ export function CallPanel({ session, conversations, socket, notify }: {
   }
 
   async function start(conversation: Conversation, kind: MediaKind) {
-    if (callRef.current) throw new Error("이미 통화 중입니다.");
+    if (callRef.current || starting.current) throw new Error("이미 통화 중입니다.");
     if (conversation.type !== "direct" || conversation.request_status !== "accepted") throw new Error("수락된 1:1 대화에서만 통화할 수 있습니다.");
+    starting.current = true;
+    try {
     const trustedDeviceIds = await assertTrusted(conversation);
+    if (!mountedRef.current || callRef.current) return;
     expectedRemoteDevices.current = new Set(trustedDeviceIds);
     rejectedRemoteDevices.current.clear();
     const active: ActiveCall = {
@@ -183,16 +199,21 @@ export function CallPanel({ session, conversations, socket, notify }: {
     callRef.current = active;
     armCallTimeout(RING_TIMEOUT_MS, "상대방이 통화에 응답하지 않았습니다.");
     try {
-      local.current = await media(kind);
+      const stream = await media(kind);
+      if (callRef.current?.callId !== active.callId) { stream.getTracks().forEach(track => track.stop()); return; }
+      local.current = stream;
       const pc = createPeer(active);
       for (const track of local.current.getTracks()) pc.addTrack(track, local.current);
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
+      if (callRef.current?.callId !== active.callId) return;
       await send({ type: "call_offer", conversation_id: conversation.conversation_id, call_id: active.callId, description: pc.localDescription, media: kind });
+      await flushLocalIce(active);
     } catch (error) {
-      end(false);
+      if (callRef.current?.callId === active.callId) end(false);
       throw error;
     }
+    } finally { starting.current = false; }
   }
 
   async function accept() {
@@ -203,7 +224,9 @@ export function CallPanel({ session, conversations, socket, notify }: {
     callRef.current = connecting;
     armCallTimeout(CONNECT_TIMEOUT_MS, "통화 연결 시간이 초과되었습니다.");
     try {
-      local.current = await media(active.media);
+      const stream = await media(active.media);
+      if (callRef.current?.callId !== active.callId) { stream.getTracks().forEach(track => track.stop()); return; }
+      local.current = stream;
       const pc = createPeer(connecting);
       for (const track of local.current.getTracks()) pc.addTrack(track, local.current);
       await pc.setRemoteDescription(active.offer);
@@ -212,13 +235,15 @@ export function CallPanel({ session, conversations, socket, notify }: {
       }
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
+      if (callRef.current?.callId !== active.callId) return;
       await send({
         type: "call_answer", conversation_id: active.conversation.conversation_id, call_id: active.callId,
         description: pc.localDescription, media: active.media, target_device_id: active.remoteDeviceId,
       });
+      await flushLocalIce(active);
     } catch (error) {
       notify(`통화 연결 실패: ${String(error)}`);
-      end(true);
+      if (callRef.current?.callId === active.callId) end(true);
     }
   }
 
@@ -336,7 +361,7 @@ export function CallPanel({ session, conversations, socket, notify }: {
   const label = call.conversation.peer?.nickname || call.conversation.peer?.username || "상대방";
   return <div className="call-overlay"><section className="call-card">
     <strong>{label}</strong>
-    <span>{call.direction === "incoming" ? `${call.media === "video" ? "영상" : "음성"} 통화가 왔습니다` : call.status === "ringing" ? "연결 요청 중…" : call.status === "connected" ? "통화 연결됨" : "연결 중…"}</span>
+    <span>{call.direction === "incoming" && call.status === "ringing" ? `${call.media === "video" ? "영상" : "음성"} 통화가 왔습니다` : call.status === "ringing" ? "연결 요청 중…" : call.status === "connected" ? "통화 연결됨" : "연결 중…"}</span>
     <div className="call-videos"><video ref={remoteVideo} autoPlay playsInline/><video ref={localVideo} autoPlay playsInline muted className={call.media === "video" ? "" : "audio-only"}/></div>
     <div className="call-actions">{call.direction === "incoming" && call.status === "ringing" ? <>
       <button className="primary" onClick={() => void accept()}>받기</button><button className="danger-button" onClick={() => end(true)}>거절</button>

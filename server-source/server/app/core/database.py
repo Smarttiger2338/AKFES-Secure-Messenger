@@ -11,7 +11,7 @@ def _db_ssl_context():
     for p,label in [(ca,'DB_TLS_CA_FILE'),(cert,'DB_TLS_CERT_FILE'),(key,'DB_TLS_KEY_FILE')]:
         if not p.is_file():raise RuntimeError(f'{label} is missing: {p!s}')
     ctx=ssl.create_default_context(ssl.Purpose.SERVER_AUTH,cafile=str(ca));ctx.minimum_version=ssl.TLSVersion.TLSv1_2;ctx.check_hostname=True;ctx.load_cert_chain(str(cert),str(key));return ctx
-engine_kwargs={'echo':settings.DEBUG,'pool_pre_ping':True}
+engine_kwargs={'echo':settings.DEBUG and settings.DB_LOG_SQL,'pool_pre_ping':True}
 if settings.DATABASE_URL.startswith('postgresql+'):
     engine_kwargs.update(pool_size=settings.DB_POOL_SIZE,max_overflow=settings.DB_MAX_OVERFLOW,pool_timeout=settings.DB_POOL_TIMEOUT_SECONDS,pool_recycle=settings.DB_POOL_RECYCLE_SECONDS)
     ctx=_db_ssl_context()
@@ -21,7 +21,7 @@ class Base(DeclarativeBase):pass
 
 async def init_db():
     if not settings.AUTO_CREATE_SCHEMA:return
-    from app.models import admin,conversation,device,file,key,message,security,social,user  # noqa
+    from app.models import admin,conversation,device,file,key,message,push,security,social,user  # noqa
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         def migrate(c):
@@ -80,6 +80,7 @@ async def init_db():
                 if 'muted' not in cols:c.execute(text(f'ALTER TABLE conversation_members ADD COLUMN muted BOOLEAN DEFAULT {bool_default} NOT NULL'))
                 if 'archived' not in cols:c.execute(text(f'ALTER TABLE conversation_members ADD COLUMN archived BOOLEAN DEFAULT {bool_default} NOT NULL'))
                 if 'last_read_at' not in cols:c.execute(text('ALTER TABLE conversation_members ADD COLUMN last_read_at TIMESTAMP WITH TIME ZONE'))
+                if 'last_read_logical_message_id' not in cols:c.execute(text('ALTER TABLE conversation_members ADD COLUMN last_read_logical_message_id VARCHAR(36)'))
                 if 'role' not in cols:c.execute(text("ALTER TABLE conversation_members ADD COLUMN role VARCHAR(16) DEFAULT 'member' NOT NULL"))
             if 'messages' in tables:
                 cols={x['name'] for x in insp.get_columns('messages')}

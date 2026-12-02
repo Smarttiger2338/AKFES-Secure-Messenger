@@ -40,6 +40,7 @@ class ConversationMember(Base):
     muted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_read_logical_message_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     role: Mapped[str] = mapped_column(String(16), nullable=False, default="member", server_default="member")
 
     conversation = relationship("Conversation", back_populates="members")

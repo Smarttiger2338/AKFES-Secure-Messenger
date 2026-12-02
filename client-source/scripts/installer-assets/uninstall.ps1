@@ -19,6 +19,15 @@ if (Test-Path -LiteralPath $uninstallKey) { Remove-Item -LiteralPath $uninstallK
 
 $appTarget = Join-Path $installDir 'AKFES-Secure-Messenger.exe'
 if (Test-Path -LiteralPath $appTarget -PathType Leaf) { Remove-Item -LiteralPath $appTarget -Force }
+$runtimeReceipt = Join-Path $installDir 'runtime-dlls.txt'
+if (Test-Path -LiteralPath $runtimeReceipt -PathType Leaf) {
+    foreach ($name in (Get-Content -LiteralPath $runtimeReceipt)) {
+        if ($name -notmatch '^[A-Za-z0-9_+.-]+\.dll$') { continue }
+        $runtime = Join-Path $installDir $name
+        if (Test-Path -LiteralPath $runtime -PathType Leaf) { Remove-Item -LiteralPath $runtime -Force }
+    }
+    Remove-Item -LiteralPath $runtimeReceipt -Force
+}
 $toolchainTarget = Join-Path $installDir 'arduino-toolchain'
 if (Test-Path -LiteralPath $toolchainTarget -PathType Container) {
     $toolchainItem = Get-Item -LiteralPath $toolchainTarget -Force

@@ -8,8 +8,9 @@ from app.core.audit import record_security_event, safe_security_log
 from app.core.config import settings
 from app.core.redis_client import make_redis_client
 from app.core.database import get_db
+from app.core.device_approval import is_bootstrap_device
 from app.core.security import get_current_user, get_current_user_allow_pending
-from app.core.high_risk import require_arduino_grant
+from app.core.high_risk import arduino_grant_lookup_id, require_arduino_grant
 from app.core.rate_limit import allow_arduino_challenge
 from app.models import schemas
 from app.models.device import Device
@@ -28,8 +29,10 @@ def _unwrap_pin_key(device_id:str,wrapped:str)->bytes:
     raw=bytes.fromhex(wrapped)
     if len(raw)!=32: raise ValueError('invalid wrapped PIN key')
     return bytes(a^b for a,b in zip(raw,_pin_wrap_mask(device_id),strict=True))
-def _challenge_key(cid:str)->str: return f'akfes:arduino:challenge:{cid}'
-def _pin_setup_key(setup_id:str)->str: return f'akfes:arduino:pin-setup:{setup_id}'
+def _state_key(kind: str, token: str, device: Device) -> str:
+    # A token refresh keeps this version. Logout, revocation and identity
+    # changes rotate it. Old records expire under their original keys.
+    return f'akfes:arduino:v2:{kind}:{device.device_id}:{device.session_version}:{token}'
 def _redis_client(): return make_redis_client(socket_connect_timeout=1,socket_timeout=2)
 def _validate_action(action:str)->None:
     if action not in set(settings.ARDUINO_ACTIONS): raise HTTPException(status_code=400,detail='Unsupported physical-authentication action')
@@ -42,20 +45,20 @@ async def bootstrap_provisioning(body:schemas.ArduinoBootstrapProvisioningReques
     if device.status=='pending':
         # Only the original registration/bootstrap slot may self-provision.
         # Later pending devices must first be approved from a trusted device.
-        if device.approved_at is not None or device.pending_identity_public_key is not None:
+        if not await is_bootstrap_device(db,device):
             raise HTTPException(status_code=403,detail='Arduino bootstrap provisioning is not available for this device')
-        approved_count=(await db.execute(select(func.count()).select_from(Device).where(Device.user_id==user.id,Device.status=='approved',Device.revoked_at.is_(None)))).scalar_one()
-        if approved_count!=0: raise HTTPException(status_code=403,detail='Approve this device before enrolling its Arduino')
     elif device.status=='approved':
-        # An already Arduino-approved secondary device may enroll its own board
-        # exactly once. Retrying the same PIN is allowed after an upload failure.
-        if device.arduino_pin_key_wrapped:
-            if candidate is None:
-                raise HTTPException(status_code=409,detail='Arduino is already configured; use authenticated PIN change')
-            try: existing=_unwrap_pin_key(device.device_id,device.arduino_pin_key_wrapped)
-            except ValueError as exc: raise HTTPException(status_code=503,detail='Physical authentication key state is invalid') from exc
-            if not hmac.compare_digest(existing,candidate):
-                raise HTTPException(status_code=409,detail='Arduino is already configured; use authenticated PIN change')
+        # An approved bearer cannot create its own physical factor. Existing
+        # configured boards may only retry the identical legacy bootstrap;
+        # authenticated PIN changes use the grant-protected endpoint below.
+        if not device.arduino_pin_key_wrapped:
+            raise HTTPException(status_code=403,detail='Initial Arduino enrollment requires an independent trusted factor')
+        if candidate is None:
+            raise HTTPException(status_code=409,detail='Arduino is already configured; use authenticated PIN change')
+        try: existing=_unwrap_pin_key(device.device_id,device.arduino_pin_key_wrapped)
+        except ValueError as exc: raise HTTPException(status_code=503,detail='Physical authentication key state is invalid') from exc
+        if not hmac.compare_digest(existing,candidate):
+            raise HTTPException(status_code=409,detail='Arduino is already configured; use authenticated PIN change')
     else:
         raise HTTPException(status_code=403,detail='Arduino provisioning is not available for this device')
     setup_id=None
@@ -68,7 +71,7 @@ async def bootstrap_provisioning(body:schemas.ArduinoBootstrapProvisioningReques
         # A normal account may add Arduino later for secret chat.  Preserve
         # the stricter bootstrap rules only for legacy pending first devices.
         record=json.dumps({'device_id':device.device_id,'mode':'bootstrap' if device.status=='pending' else 'initial'},separators=(',',':'))
-        try: stored=await client.set(_pin_setup_key(setup_id),record,ex=PIN_SETUP_TTL_SECONDS,nx=True)
+        try: stored=await client.set(_state_key('pin-setup',setup_id,device),record,ex=PIN_SETUP_TTL_SECONDS,nx=True)
         except Exception as exc: raise HTTPException(status_code=503,detail='PIN provisioning temporarily unavailable') from exc
         finally: await client.aclose()
         if not stored: raise HTTPException(status_code=503,detail='Could not allocate PIN provisioning state')
@@ -85,7 +88,7 @@ async def start_pin_provisioning(body:schemas.ArduinoPinProvisioningRequest,resp
     record={'device_id':device.device_id,'mode':'change'}
     if body.pin: record['pin_key_wrapped']=_wrap_pin_key(device.device_id,_pin_key(device.device_id,body.pin))
     record=json.dumps(record,separators=(',',':'))
-    try: stored=await client.set(_pin_setup_key(setup_id),record,ex=PIN_SETUP_TTL_SECONDS,nx=True)
+    try: stored=await client.set(_state_key('pin-setup',setup_id,device),record,ex=PIN_SETUP_TTL_SECONDS,nx=True)
     except Exception as exc: raise HTTPException(status_code=503,detail='PIN provisioning temporarily unavailable') from exc
     finally: await client.aclose()
     if not stored: raise HTTPException(status_code=503,detail='Could not allocate PIN provisioning state')
@@ -96,19 +99,18 @@ async def start_pin_provisioning(body:schemas.ArduinoPinProvisioningRequest,resp
 @router.post('/pin-provisioning/commit',response_model=schemas.ArduinoPinCommitResponse)
 async def commit_pin_provisioning(body:schemas.ArduinoPinCommitRequest,current:tuple=Depends(get_current_user_allow_pending),db:AsyncSession=Depends(get_db)):
     user,device=current;client=_redis_client()
-    try: raw=await client.getdel(_pin_setup_key(body.setup_id))
+    try: raw=await client.getdel(_state_key('pin-setup',body.setup_id,device))
     except Exception as exc: raise HTTPException(status_code=503,detail='PIN provisioning temporarily unavailable') from exc
     finally: await client.aclose()
     if raw is None: raise HTTPException(status_code=400,detail='Unknown or expired PIN setup')
-    try: record=json.loads(raw);setup_device_id=str(record['device_id']);mode=str(record.get('mode','change'))
+    try: record=json.loads(raw);setup_device_id=str(record['device_id']);mode=str(record['mode'])
     except Exception as exc: raise HTTPException(status_code=400,detail='Invalid PIN setup state') from exc
     if setup_device_id!=device.device_id: raise HTTPException(status_code=400,detail='PIN setup mismatch')
     if mode=='bootstrap':
-        if device.status!='pending' or device.approved_at is not None or device.pending_identity_public_key is not None:
+        if not await is_bootstrap_device(db,device):
             raise HTTPException(status_code=403,detail='Bootstrap PIN setup is no longer available')
-        approved_count=(await db.execute(select(func.count()).select_from(Device).where(Device.user_id==user.id,Device.status=='approved',Device.revoked_at.is_(None)))).scalar_one()
-        if approved_count!=0: raise HTTPException(status_code=403,detail='Another device was approved before bootstrap PIN setup completed')
-    elif mode not in {'initial','change'} or device.status!='approved': raise HTTPException(status_code=403,detail='PIN setup requires an approved device')
+    elif mode=='initial': raise HTTPException(status_code=403,detail='Initial Arduino enrollment requires an independent trusted factor')
+    elif mode!='change' or device.status!='approved': raise HTTPException(status_code=403,detail='PIN setup requires an approved device')
     if body.pin_key_hex:
         try: pin_key=bytes.fromhex(body.pin_key_hex)
         except ValueError as exc: raise HTTPException(status_code=400,detail='Invalid keypad PIN key') from exc
@@ -127,6 +129,8 @@ async def create_challenge(body:schemas.ArduinoChallengeRequest,current:tuple=De
     _validate_action(body.action)
     user,device=current
     if not await allow_arduino_challenge(device.device_id): raise HTTPException(status_code=429,detail='Too many physical authentication challenges')
+    if body.action=='device.bootstrap' and not await is_bootstrap_device(db,device):
+        raise HTTPException(403,'Device is not eligible for bootstrap approval')
     if device.status!='approved' and body.action!='device.bootstrap': raise HTTPException(status_code=403,detail='Pending devices may only perform bootstrap authentication')
     pin_required=bool(device.arduino_pin_key_wrapped)
     if body.action!='device.bootstrap':
@@ -137,7 +141,7 @@ async def create_challenge(body:schemas.ArduinoChallengeRequest,current:tuple=De
         pin_required=True
     cid=str(uuid.uuid4()); nonce=secrets.token_hex(32); expires=time.time()+TTL_SECONDS
     client=_redis_client()
-    try: stored=await client.set(_challenge_key(cid),json.dumps({'device_id':device.device_id,'nonce':nonce,'action':body.action},separators=(',',':')),ex=TTL_SECONDS,nx=True)
+    try: stored=await client.set(_state_key('challenge',cid,device),json.dumps({'device_id':device.device_id,'nonce':nonce,'action':body.action},separators=(',',':')),ex=TTL_SECONDS,nx=True)
     except Exception as exc: raise HTTPException(status_code=503,detail='Physical authentication temporarily unavailable') from exc
     finally: await client.aclose()
     if not stored: raise HTTPException(status_code=503,detail='Could not allocate physical authentication challenge')
@@ -150,7 +154,7 @@ async def verify_challenge(body:schemas.ArduinoVerifyRequest,current:tuple=Depen
     user,device=current
     if device.status!='approved' and body.action!='device.bootstrap': raise HTTPException(status_code=403,detail='Pending devices may only perform bootstrap authentication')
     client=_redis_client()
-    try: raw=await client.getdel(_challenge_key(body.challenge_id))
+    try: raw=await client.getdel(_state_key('challenge',body.challenge_id,device))
     except Exception as exc: raise HTTPException(status_code=503,detail='Physical authentication temporarily unavailable') from exc
     finally: await client.aclose()
     if raw is None: raise HTTPException(status_code=400,detail='Unknown, expired, or already-used challenge')
@@ -175,11 +179,11 @@ async def verify_challenge(body:schemas.ArduinoVerifyRequest,current:tuple=Depen
         await record_security_event(db,'arduino.connect','allowed',user_id=user.id,device_id=device.device_id)
         return schemas.ArduinoVerifyResponse(verified=True,challenge_id=body.challenge_id,grant_id=grant_id,action=body.action,message='Arduino connection verified')
     if body.action=='device.bootstrap':
-        if device.status!='pending' or device.approved_at is not None: raise HTTPException(status_code=400,detail='Device is not awaiting bootstrap approval')
+        if not await is_bootstrap_device(db,device): raise HTTPException(status_code=403,detail='Device is not eligible for bootstrap approval')
         device.status='approved'; device.approved_at=datetime.now(timezone.utc); device.pending_identity_public_key=None; device.pending_device_public_key=None; device.pending_device_key_signature=None; device.session_version+=1
         await record_security_event(db,'arduino.bootstrap','allowed',user_id=user.id,device_id=device.device_id)
         await db.flush()
         return schemas.ArduinoVerifyResponse(verified=True,challenge_id=body.challenge_id,grant_id=grant_id,action=body.action,message='Bootstrap approved; sign in again')
-    db.add(ArduinoGrant(grant_id=grant_id,challenge_id=body.challenge_id,user_id=user.id,device_id=device.device_id,action=body.action,expires_at=datetime.now(timezone.utc)+timedelta(seconds=60)))
+    db.add(ArduinoGrant(grant_id=arduino_grant_lookup_id(grant_id,device.session_version),challenge_id=body.challenge_id,user_id=user.id,device_id=device.device_id,action=body.action,expires_at=datetime.now(timezone.utc)+timedelta(seconds=60)))
     await record_security_event(db,'arduino.grant','allowed',user_id=user.id,device_id=device.device_id,details=body.action)
     return schemas.ArduinoVerifyResponse(verified=True,challenge_id=body.challenge_id,grant_id=grant_id,action=body.action,message='One-time physical-authentication grant issued')

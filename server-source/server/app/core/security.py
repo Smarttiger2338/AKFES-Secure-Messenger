@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
+from app.core.friend_gateway import local_account_blocked
 from app.core.database import get_db
 from app.models.device import Device
 from app.models.user import User
@@ -82,6 +83,8 @@ def _read_key(path: str, label: str) -> str:
 
 
 def create_access_token(user_id: str, device_id: str, session_version: int = 1) -> str:
+    if local_account_blocked(settings, user_id):
+        raise HTTPException(status_code=401, detail="Could not validate credentials")
     if not settings.AUTH_ISSUER_ENABLED:
         raise HTTPException(status_code=503, detail='Authentication issuer is not available on this node')
     now = datetime.now(timezone.utc)
@@ -125,6 +128,8 @@ def decode_access_token(token: str) -> tuple[str, str, int]:
 
 async def resolve_session_token(token: str, db: AsyncSession, allow_pending: bool=False) -> tuple[User, Device]:
     user_id, device_id, sv = decode_access_token(token)
+    if local_account_blocked(settings, user_id):
+        raise HTTPException(status_code=401, detail="Could not validate credentials")
     user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
     if user is None:
         raise HTTPException(status_code=401, detail='Could not validate credentials')

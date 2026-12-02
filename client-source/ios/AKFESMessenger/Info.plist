@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleDisplayName</key><string>$(INFOPLIST_KEY_CFBundleDisplayName)</string>
+  <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+  <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+  <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+  <key>LSRequiresIPhoneOS</key><true/>
+  <key>UILaunchScreen</key><dict/>
+  <key>UISupportedInterfaceOrientations</key><array>
+    <string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string>
+    <string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string>
+  </array>
+  <key>NSLocalNetworkUsageDescription</key><string>같은 Wi-Fi에 있는 Mac의 AKFES 테스트 서버에 연결합니다.</string>
+  <key>NSMicrophoneUsageDescription</key><string>상대방과 음성 및 영상 통화를 할 때 마이크를 사용합니다.</string>
+  <key>NSCameraUsageDescription</key><string>상대방과 영상 통화를 할 때 카메라를 사용합니다.</string>
+  <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+  <key>AKFES_API_BASE</key><string>$(AKFES_API_BASE)</string>
+  <key>AKFES_AUTH_BASE</key><string>$(AKFES_AUTH_BASE)</string>
+  <key>AKFES_WS_BASE</key><string>$(AKFES_WS_BASE)</string>
+  <key>AKFES_APNS_ENVIRONMENT</key><string>$(AKFES_APNS_ENVIRONMENT)</string>
+  <key>AKFES_LOCAL_CA_BASE64URL</key><string>$(AKFES_LOCAL_CA_BASE64URL)</string>
+</dict></plist>

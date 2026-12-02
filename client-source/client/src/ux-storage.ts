@@ -15,6 +15,19 @@ export function clearDraft(userId:string,conversationId:string):void{
   try{sessionStorage.removeItem(key(userId,conversationId))}catch{}
 }
 
+export function loadDraftReply(userId: string, conversationId: string): string | null {
+  try { return sessionStorage.getItem(key(userId, conversationId) + ":reply"); }
+  catch { return null; }
+}
+
+export function saveDraftReply(userId: string, conversationId: string, reference: string | null): void {
+  const id = key(userId, conversationId) + ":reply";
+  try {
+    if (reference) sessionStorage.setItem(id, reference);
+    else sessionStorage.removeItem(id);
+  } catch {}
+}
+
 /** Preserve only the current conversation identifier for task resumption.
  * Message content and secret-chat state are never stored here. */
 export function loadLastConversation(userId:string):string|null{

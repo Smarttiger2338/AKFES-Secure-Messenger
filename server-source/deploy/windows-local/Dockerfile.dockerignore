@@ -1,0 +1,5 @@
+**
+!server/requirements.txt
+!server/app/**/*.py
+!deploy/windows-local/entrypoint.sh
+!deploy/windows-local/prepare_local.py

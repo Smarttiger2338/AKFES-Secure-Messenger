@@ -22,6 +22,17 @@ if ($LASTEXITCODE -ne 0) { throw 'The offline Arduino toolchain could not be ext
 $expandedToolchain = Join-Path $toolchainStage 'arduino-toolchain'
 if (-not (Test-Path -LiteralPath (Join-Path $expandedToolchain 'READY') -PathType Leaf)) { throw 'The offline Arduino toolchain archive is invalid.' }
 Copy-Item -LiteralPath $expandedToolchain -Destination $installDir -Recurse -Force
+$runtimeReceipt = Join-Path $installDir 'runtime-dlls.txt'
+$runtimeFiles = @(Get-ChildItem -LiteralPath $toolchainStage -File -Filter '*.dll')
+foreach ($file in $runtimeFiles) { Copy-Item -LiteralPath $file.FullName -Destination $installDir -Force }
+if (Test-Path -LiteralPath $runtimeReceipt -PathType Leaf) {
+    foreach ($name in (Get-Content -LiteralPath $runtimeReceipt)) {
+        if ($name -notmatch '^[A-Za-z0-9_+.-]+\.dll$' -or $runtimeFiles.Name -contains $name) { continue }
+        $stale = Join-Path $installDir $name
+        if (Test-Path -LiteralPath $stale -PathType Leaf) { Remove-Item -LiteralPath $stale -Force }
+    }
+}
+[IO.File]::WriteAllLines($runtimeReceipt, [string[]]@($runtimeFiles | ForEach-Object Name))
 
 $shell = New-Object -ComObject WScript.Shell
 $desktopShortcut = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) "$productName.lnk"))

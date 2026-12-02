@@ -1,0 +1,77 @@
+# Optional companion to compose.yaml. No host routes to storage or the friend API.
+services:
+  friend-api:
+    build:
+      context: ../../..
+      dockerfile: server-source/deploy/macos-local/Dockerfile
+      target: server
+      args:
+        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:?}
+    restart: unless-stopped
+    entrypoint: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-server-header", "--no-access-log", "--no-proxy-headers"]
+    environment:
+      DEBUG: "false"
+      ROUTE_PROFILE: home-friend
+      AUTO_CREATE_SCHEMA: "false"
+      ARDUINO_VERIFIER_ENABLED: "false"
+      DATABASE_URL: postgresql+asyncpg://akfes:${AKFES_LOCAL_DB_PASSWORD:?}@db:5432/akfes
+      REDIS_SECURITY_URL: redis://security-redis:6379/0
+      REDIS_REALTIME_URL: redis://realtime-redis:6379/0
+      REDIS_REQUIRED_FOR_READY: "true"
+      RATE_LIMIT_FAIL_CLOSED: "true"
+      REQUIRE_DEVICE_POP: "true"
+      REGISTRATION_INVITE_SHA256: ${AKFES_LOCAL_INVITE_SHA256:?}
+      JWT_ALGORITHM: RS256
+      JWT_PRIVATE_KEY_FILE: /run/akfes-local/jwt-private.pem
+      JWT_PUBLIC_KEY_FILE: /run/akfes-local/jwt-public.pem
+      SECRET_KEY: ${AKFES_LOCAL_APP_SECRET:?}
+      FRIEND_LOCAL_ONLY_USER_IDS: '${AKFES_LOCAL_ADMIN_USER_IDS:?}'
+      CORS_ORIGINS: &friend-origins '["${AKFES_FRIEND_ORIGIN:?}"]'
+      WS_ALLOWED_ORIGINS: *friend-origins
+      TRUSTED_HOSTS: '["${AKFES_FRIEND_HOST:?}"]'
+      AKFES_FRIEND_HOST: ${AKFES_FRIEND_HOST:?}
+      FILES_DIR: /app/encrypted-files
+    volumes:
+      - jwt-keys:/run/akfes-local:ro
+      - encrypted-files:/app/encrypted-files
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8000/health/ready', headers={'Host':os.environ['AKFES_FRIEND_HOST']}), timeout=3)"]
+      interval: 30s
+      start_interval: 2s
+      start_period: 30s
+      timeout: 5s
+      retries: 3
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp]
+  friend-web:
+    build:
+      context: ../../..
+      dockerfile: server-source/deploy/macos-local/Dockerfile
+      target: friend-web
+      args:
+        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:?}
+        AKFES_WEB_SAME_ORIGIN: "true"
+    environment:
+      AKFES_FRIEND_HOST: ${AKFES_FRIEND_HOST:?}
+      AKFES_FRIEND_ORIGIN: ${AKFES_FRIEND_ORIGIN:?}
+      AKFES_FRIEND_BIND: 0.0.0.0
+      NGINX_ENVSUBST_FILTER: ^AKFES_FRIEND_
+    restart: unless-stopped
+    depends_on:
+      friend-api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${AKFES_FRIEND_PORT:-1426}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --header=\"Host: $$AKFES_FRIEND_HOST\" -O /dev/null http://127.0.0.1:8080/"]
+      interval: 30s
+      start_interval: 2s
+      start_period: 30s
+      timeout: 5s
+      retries: 3
+    security_opt: ["no-new-privileges:true"]

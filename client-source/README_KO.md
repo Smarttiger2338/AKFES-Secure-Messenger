@@ -1,21 +1,29 @@
-# AKFES Windows + Web 운영 클라이언트 v25 소스
+# AKFES 클라이언트
 
-이 패키지는 서버 코드·데이터베이스·Redis·운영 비밀값을 포함하지 않습니다. 클라이언트는 다음 주소에 고정됩니다.
+웹·Windows·Mac·Android는 React로 작성한 대화 화면을 공유합니다. iPhone과 iPad는 SwiftUI 화면에서 같은 서버 API와 종단간 암호화 규약을 사용합니다.
 
-- API/Auth: `https://api.akfes.pe.kr`
-- WebSocket: `wss://api.akfes.pe.kr`
+| 구성 요소 | 소스 |
+| --- | --- |
+| 웹 화면과 브라우저 장치 | [client/src](client/src/) |
+| Windows·Mac·Android 앱과 운영체제 연동 | [client/src-tauri](client/src-tauri/) |
+| iPhone·iPad 앱과 Xcode 설정 | [ios](ios/README.md) |
+| Rust 암호화 라이브러리와 상호운용 규약 | [akfes-core](akfes-core/) · [E2EE v4](PROTOCOL_E2EE_V4.md) |
+| Arduino 비밀 기능 | [arduino](arduino/) |
 
-`scripts/build-vultr-production-client.ps1`로 운영 실행 파일과 바로 설치할 수 있는 Windows 설치 프로그램을 빌드합니다. Arduino IDE 없이도 펌웨어를 설치할 수 있도록 고정 버전 Arduino CLI/AVR 코어를 Setup 파일에 포함하며, 긴 Windows 경로에서도 동작하도록 내부 도구 묶음은 tar 형식을 사용합니다. `local-test-provisioning` 기능은 운영 빌드에 포함되지 않으므로 클라이언트가 서버 비밀값을 생성하거나 로컬 테스트 서버를 프로비저닝할 수 없습니다.
+## 로컬 실행과 운영 빌드
 
-최초 장치 승인 시 운영 서버는 아직 승인된 장치가 없는 원래 등록 장치에만 장치별 Arduino 키를 전달합니다. Windows 앱은 이 키로 선택한 Arduino 펌웨어를 자동 생성·업로드한 뒤 서버 challenge를 검증합니다. 서버 마스터 키는 클라이언트로 전달되지 않습니다.
+로컬 서버를 시작하고 웹으로 접속하는 방법은 [로컬 실행 안내](../LOCAL_TEST_GUIDE_KO.md)에 있습니다. 로컬 네이티브 앱은 저장소 루트의 [Mac 빌드](../BUILD_MACOS_APP.sh), [Windows 빌드](../BUILD_WINDOWS_APP.ps1), [Android 빌드](../BUILD_ANDROID_APP.sh) 또는 [iOS Xcode 프로젝트](ios/README.md)를 사용합니다.
+
+Windows의 [Vultr 운영 빌드 스크립트](scripts/build-vultr-production-client.ps1)는 API와 인증을 `https://api.akfes.pe.kr`, 실시간 연결을 `wss://api.akfes.pe.kr`로 설정합니다. `-WebOnly`를 지정하면 `client/dist/`에 정적 웹 파일을 만듭니다. 전체 빌드는 Windows 실행 파일과 설치 프로그램을 만들고, 고정 버전 Arduino CLI와 AVR 코어를 설치 프로그램에 포함합니다.
+
+첫 장치부터 Arduino 승인을 요구하도록 설정한 서버에서는 원래 등록 장치에서 최초 키패드를 설정합니다. Windows 앱은 장치별 키로 선택한 Arduino 펌웨어를 생성·업로드한 뒤 서버의 확인 요청에 응답합니다.
 
 ## 웹 장치
 
 - `client/src/web-crypto.ts`는 Tauri가 없는 브라우저에서 Ed25519/X25519, PreKey, E2EE v4 Ratchet, Safety Number와 암호화 파일 기능을 제공합니다.
 - 웹 장치 상태는 계정 비밀번호 기반 PBKDF2/AES-GCM으로 암호화되어 IndexedDB에 저장됩니다.
 - 접근 토큰은 메모리에만 유지됩니다.
-- 웹 장치 승인과 폐기는 Windows 앱 + Arduino에서 수행합니다.
-- Vultr에서 직접 제공하는 웹판은 `AKFES-Vultr-Server-v10/web`에 포함되며 Windows 앱과 같은 React 화면과 E2EE 흐름을 사용합니다.
+- 일반 설정에서는 이미 승인된 웹이나 데스크톱 장치의 **메뉴 → 신뢰 장치**에서 새 기기의 확인 코드와 계정 비밀번호로 추가 장치를 승인합니다. 장치 폐기와 별도 하드웨어 승인 정책에는 Arduino 확인 절차가 적용됩니다.
 
 ## 화면 캡처·비밀 내용 보호
 

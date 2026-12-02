@@ -1,0 +1,10 @@
+# Serve reaches only the friend web listener on its own container loopback.
+services:
+  friend-web:
+    network_mode: service:friend-vpn
+    environment:
+      AKFES_FRIEND_BIND: 127.0.0.1
+    networks: !reset []
+    ports: !reset []
+  friend-api:
+    networks: [default, friend-edge]

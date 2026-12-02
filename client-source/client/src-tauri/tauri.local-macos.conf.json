@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "AKFES Messenger",
+  "identifier": "io.github.smarttiger2338.akfes.messenger.macos.local",
+  "build": {
+    "beforeBuildCommand": "npm run build:macos:local",
+    "frontendDist": "../dist-macos"
+  },
+  "app": {
+    "security": {
+      "capabilities": ["main-capability", "macos-local-capability"],
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:1425 ws://127.0.0.1:1425; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset: blob:; object-src 'none'; frame-src blob:; base-uri 'none'; form-action 'none'"
+    }
+  }
+}

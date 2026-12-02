@@ -1,0 +1,29 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "android-main",
+  "description": "Approved commands on the local Android webview only",
+  "platforms": ["android"],
+  "local": true,
+  "windows": ["main"],
+  "permissions": [
+    "allow-ensure-device-identity",
+    "allow-ensure-e2ee-bundle",
+    "allow-bind-server-device",
+    "allow-clear-server-device-binding",
+    "allow-peer-identity-status",
+    "allow-verify-peer-identity",
+    "allow-encrypt-text-with-ratchet",
+    "allow-decrypt-text-with-ratchet",
+    "allow-decrypt-own-sent-ratchet",
+    "allow-has-ratchet-session",
+    "allow-retire-outbound-ratchet-session",
+    "allow-consume-local-one-time-prekey",
+    "allow-encrypt-file-bytes",
+    "allow-decrypt-file-bytes",
+    "allow-sign-device-proof",
+    "allow-verify-secret-gate",
+    "allow-sign-call-signal",
+    "allow-verify-call-signal",
+    "allow-save-android-document"
+  ]
+}

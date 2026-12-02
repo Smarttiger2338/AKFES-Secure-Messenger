@@ -1,3 +1,4 @@
+import hashlib
 from datetime import datetime, timezone
 
 from fastapi import Depends, Header, HTTPException
@@ -30,6 +31,13 @@ async def record_audit(
     ))
 
 
+def arduino_grant_lookup_id(token: str, session_version: int) -> str:
+    # The client retains its random UUID. A hex digest fits the existing
+    # column and cannot match a legacy grant stored as a hyphenated UUID.
+    scope = f"akfes:arduino:grant:v2:{session_version}:{token}"
+    return hashlib.sha256(scope.encode()).hexdigest()[:36]
+
+
 def require_arduino_grant(action: str):
     async def dependency(
         current: tuple = Depends(get_current_user),
@@ -44,7 +52,7 @@ def require_arduino_grant(action: str):
         result = await db.execute(
             update(ArduinoGrant)
             .where(
-                ArduinoGrant.grant_id == x_arduino_grant,
+                ArduinoGrant.grant_id == arduino_grant_lookup_id(x_arduino_grant, device.session_version),
                 ArduinoGrant.user_id == user.id,
                 ArduinoGrant.device_id == device.device_id,
                 ArduinoGrant.action == action,

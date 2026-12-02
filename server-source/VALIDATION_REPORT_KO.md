@@ -1,35 +1,23 @@
-# AKFES Vultr 서버 전용 배포본 검증
+# AKFES 서버 검증
 
-## 적용 대상
+## 공개 소스 검사
 
-- Vultr `158.247.253.60`
-- `api.akfes.pe.kr`
-- Ubuntu + Docker Compose + Caddy
-- `/opt/akfes` 운영 디렉터리
+저장소 루트에서 다음 명령으로 Python 가상 환경을 준비합니다. GitHub Actions는 Python 3.12를 사용합니다.
 
-## 통과한 검사
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install --require-hashes -r server-source/server/requirements.lock
+(cd server-source/server && ../../.venv/bin/python -m compileall -q app tests && ../../.venv/bin/python -m pytest -q)
+```
 
-- Python 서버 소스 `compileall`: PASS
-- 기존 보안 정적 감사: PASS
-- 기존 릴리스 후보 감사: PASS
-- 서버 전용 패키지 필수 파일 검사: PASS
-- 클라이언트 및 로컬 테스트 스택 제외 검사: PASS
-- 운영 비밀값·초대 코드·JWT 개인키 미포함 검사: PASS
-- PostgreSQL/Redis 호스트 포트 미공개 검사: PASS
-- API/Auth 루프백 바인딩 검사: PASS
-- Docker 내부 네트워크 검사: PASS
-- Caddy API/Auth 분기 검사: PASS
-- `api.akfes.pe.kr` 운영 주소 고정 검사: PASS
+기본 테스트는 메모리 SQLite를 사용합니다. Compose가 설치돼 있으면 다음 명령으로 운영 구성의 구문을 독립적으로 확인할 수 있습니다.
 
-## 서버에서 수행해야 하는 검사
+```sh
+docker compose -f server-source/deploy/vultr-production/docker-compose.yml --env-file server-source/deploy/vultr-production/.env.production.example config --no-interpolate --quiet
+```
 
-이 Windows 작업 환경에서는 Docker CLI/daemon과 서버용 Python 테스트 의존성을 사용할 수 없어 다음 검사는 Vultr의 `deploy.sh` 및 `verify-production.sh`가 수행합니다.
+## 실행 중인 서비스 검사
 
-- `docker compose config --quiet`
-- 이미지 pull/build
-- PostgreSQL, Security Redis, Realtime Redis, API, Auth 실제 기동
-- `/health/live`, `/health/ready`
-- 외부 HTTPS `https://api.akfes.pe.kr/health/ready`
-- 내부 포트 외부 노출 검사
+Mac에서는 저장소 루트의 `AKFES 서버 열기.command` 메뉴에서 재시작 검사를 선택하면 별도의 Docker 프로젝트로 실행과 데이터 보존을 확인합니다.
 
-서버 검사가 하나라도 실패하면 운영 배포 완료로 간주하지 않습니다.
+자체 호스팅 환경에서는 [운영 배포 안내](deploy/vultr-production/README_KO.md)에 따라 서버를 시작한 뒤 `verify-production.sh`를 실행합니다. 이 검사는 설치된 서비스의 준비 상태, HTTPS 웹 응답과 포트 바인딩을 확인합니다.

@@ -29,6 +29,10 @@ if [[ -f /opt/akfes/secrets/.pki-rotated ]]; then
   docker compose up -d --remove-orphans --force-recreate
   rm -f /opt/akfes/secrets/.pki-rotated
 else
+  # Bind-mounted ACL/grant script changes do not change the Compose service
+  # hash. Recreate these services so permission fixes are actually applied.
+  docker compose up -d --force-recreate security-redis
+  docker compose up -d --force-recreate grants
   docker compose up -d --remove-orphans
 fi
 docker compose ps

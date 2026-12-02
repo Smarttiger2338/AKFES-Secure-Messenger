@@ -4,7 +4,7 @@ import type { LocalIdentity, PeerIdentityStatus, PreKeyPublic } from "./types";
 import {
   lockWebProfile, unlockWebProfile, webBindServerDevice, webClearServerDeviceBinding, webConsumePrekey,
   webDecryptFile, webDecryptOwn, webDecryptText, webEncryptFile, webEncryptText,
-  webEnsureBundle, webEnsureIdentity, webHasRatchet, webPeerStatus,
+  webEnsureBundle, webEnsureIdentity, webHasRatchet, webPeerStatus, webRetireOutboundRatchetSession,
   webSignCallSignal, webSignDeviceProof, webSignSecretGate, webVerifyCallSignal, webVerifySecretGate, webVerifyPeer,
 } from "./web-crypto";
 
@@ -23,7 +23,21 @@ export async function clearServerDeviceBinding(username:string){if(isTauri())awa
 export async function peerIdentityStatus(username:string,peerUserId:string,key:{device_id:string;identity_public_key:string;device_public_key:string|null;device_key_signature:string|null}){if(!key.device_public_key||!key.device_key_signature)throw new Error("상대 장치 키 서명이 없습니다.");return isTauri()?invoke<PeerIdentityStatus>("peer_identity_status",{profile:profile(username),peerUserId,peerDeviceId:key.device_id,identityPublicKey:key.identity_public_key,devicePublicKey:key.device_public_key,deviceKeySignature:key.device_key_signature}):webPeerStatus(profile(username),peerUserId,key)}
 export async function verifyPeerIdentity(username:string,peerUserId:string,key:{device_id:string;identity_public_key:string;device_public_key:string|null;device_key_signature:string|null},confirmedSafetyNumber:string){if(!key.device_public_key||!key.device_key_signature)throw new Error("상대 장치 키 서명이 없습니다.");return isTauri()?invoke<PeerIdentityStatus>("verify_peer_identity",{profile:profile(username),peerUserId,peerDeviceId:key.device_id,identityPublicKey:key.identity_public_key,devicePublicKey:key.device_public_key,deviceKeySignature:key.device_key_signature,confirmedSafetyNumber}):webVerifyPeer(profile(username),peerUserId,key,confirmedSafetyNumber)}
 export async function hasRatchetSession(args:{username:string;conversationId:string;localDeviceId:string;remoteDeviceId:string}){const {username,...rest}=args;return isTauri()?invoke<boolean>("has_ratchet_session",{profile:profile(username),...rest}):webHasRatchet(profile(username),rest.conversationId,rest.localDeviceId,rest.remoteDeviceId)}
-export async function encryptTextWithRatchet(args:{username:string;plaintext:string;peerUserId:string;peerIdentityPublicKey:string;peerDevicePublicKey:string;peerDeviceKeySignature:string;signedPrekeyId:number;signedPrekeyPublicKey:string;signedPrekeySignature:string;oneTimePrekey:PreKeyPublic|null;conversationId:string;localDeviceId:string;remoteDeviceId:string;logicalMessageId:string;messageType:"text"|"file"|"secret_text"|"secret_file";trustedOwnDevice?:boolean}){const {username,...rest}=args;return isTauri()?invoke<RatchetEncryptedPayload>("encrypt_text_with_ratchet",{profile:profile(username),...rest}):webEncryptText(profile(username),rest)}
+export async function retireOutboundRatchetSession({ username, conversationId, localDeviceId, remoteDeviceId, sessionId }: {
+  username: string;
+  conversationId: string;
+  localDeviceId: string;
+  remoteDeviceId: string;
+  sessionId: string;
+}): Promise<void> {
+  const localProfile = profile(username);
+  if (isTauri()) {
+    await invoke("retire_outbound_ratchet_session", { profile: localProfile, conversationId, localDeviceId, remoteDeviceId, sessionId });
+  } else {
+    await webRetireOutboundRatchetSession(localProfile, conversationId, localDeviceId, remoteDeviceId, sessionId);
+  }
+}
+export async function encryptTextWithRatchet(args:{username:string;plaintext:string;peerUserId:string;peerIdentityPublicKey:string;peerDevicePublicKey:string;peerDeviceKeySignature:string;signedPrekeyId:number;signedPrekeyPublicKey:string;signedPrekeySignature:string;oneTimePrekey:PreKeyPublic|null;conversationId:string;localDeviceId:string;remoteDeviceId:string;logicalMessageId:string;messageType:"text"|"file"|"secret_text"|"secret_file"}){const {username,...rest}=args;return isTauri()?invoke<RatchetEncryptedPayload>("encrypt_text_with_ratchet",{profile:profile(username),...rest}):webEncryptText(profile(username),rest)}
 export async function decryptTextWithRatchet(args:{username:string;ciphertext:string;nonce:string;senderDevicePublicKey:string;signedPrekeyId:number;oneTimePrekeyId:number|null;ephemeralPublicKey:string|null;ratchetSessionId:string;conversationId:string;localDeviceId:string;remoteDeviceId:string;senderMessageNumber:number;logicalMessageId:string;messageType:string}){const {username,...rest}=args;return isTauri()?invoke<string>("decrypt_text_with_ratchet",{profile:profile(username),...rest}):webDecryptText(profile(username),rest)}
 export async function decryptOwnSentRatchet(args:{username:string;ciphertext:string;nonce:string;conversationId:string;localDeviceId:string;remoteDeviceId:string;senderMessageNumber:number;ratchetSessionId:string;logicalMessageId:string;messageType:string}){const {username,...rest}=args;return isTauri()?invoke<string>("decrypt_own_sent_ratchet",{profile:profile(username),...rest}):webDecryptOwn(profile(username),rest)}
 export async function consumeLocalOneTimePrekey(username:string,keyId:number){return isTauri()?invoke<E2eeBundle>("consume_local_one_time_prekey",{profile:profile(username),keyId}):webConsumePrekey(profile(username),keyId)}

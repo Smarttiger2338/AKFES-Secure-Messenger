@@ -70,7 +70,7 @@ make_cert security-redis-server security-redis-server 'DNS:security-redis' serve
 make_cert redis-server redis-server 'DNS:realtime-redis,DNS:redis' serverAuth
 make_cert node1-api akfes_api 'DNS:akfes-api' clientAuth
 make_cert node1-auth akfes_auth 'DNS:akfes-auth' clientAuth
-make_cert node2-api akfes_realtime_health 'DNS:akfes-realtime-health' clientAuth
+make_cert node2-api akfes_node2 'DNS:akfes-realtime-health' clientAuth
 
 openssl x509 -in "$tmp/pki/ca.crt" -noout -ext keyUsage | grep -q 'Certificate Sign'
 install -m 0600 "$tmp/pki/ca.key" "$OUT/pki/ca.key"

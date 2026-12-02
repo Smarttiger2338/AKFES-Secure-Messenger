@@ -2,6 +2,7 @@ import asyncio
 import base64
 import os
 import uuid
+from datetime import datetime,timezone
 
 os.environ.setdefault("DEBUG","true")
 os.environ.setdefault("DATABASE_URL","sqlite+aiosqlite:///:memory:")
@@ -15,7 +16,7 @@ from app.models import schemas
 from app.models.device import Device
 from app.models.key import PreKey
 from app.models.user import User
-from app.routers.keys import upload_prekeys
+from app.routers.keys import _utc_datetime,upload_prekeys
 
 
 class _Scalars:
@@ -58,3 +59,10 @@ def test_reuploading_current_signed_prekey_does_not_retire_it():
         assert stored.used is False
         assert db.added==[]
     asyncio.run(scenario())
+
+
+def test_sqlite_naive_prekey_timestamps_are_treated_as_utc():
+    naive=datetime(2026,1,2,3,4,5)
+    normalized=_utc_datetime(naive)
+    assert normalized.tzinfo is timezone.utc
+    assert normalized==datetime(2026,1,2,3,4,5,tzinfo=timezone.utc)

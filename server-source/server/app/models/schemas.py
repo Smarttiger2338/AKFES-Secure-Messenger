@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 class StrictRequest(BaseModel):
@@ -39,15 +39,33 @@ class LoginRequest(StrictRequest):
         return v
 class AuthResponse(BaseModel):
     user_id:str; username:str; device_id:str; session_token:str
+    trusted_approval_available:bool=False
     is_new_device:bool=False; requires_approval:bool=False; key_changed:bool=False; bootstrap_required:bool=False; registration_resumed:bool=False; arduino_setup_required:bool=False; approval_code:Optional[str]=None
 
 class UserPublic(BaseModel): user_id:str; username:str; nickname:Optional[str]=None
 class UserSearchResponse(BaseModel): users:List[UserPublic]
 class DeviceInfo(BaseModel):
+    trusted_approval_available:bool=False
     device_id:str; device_name:str; identity_public_key:str; device_public_key:Optional[str]=None; device_key_signature:Optional[str]=None; status:str='approved'; key_fingerprint:str
     created_at:Optional[str]=None; approved_at:Optional[str]=None; last_seen:Optional[str]=None; key_changed_at:Optional[str]=None; is_current:bool=False; arduino_configured:bool=False; approval_code:Optional[str]=None
 class DeviceListResponse(BaseModel): devices:List[DeviceInfo]
 class DeviceActionResponse(BaseModel): status:str; device_id:str; message:str
+
+class ConfirmDeviceRequest(StrictRequest):
+    password: str = Field(min_length=10, max_length=128, repr=False)
+    approval_code: str = Field(pattern=r'^[A-Fa-f0-9]{8}$', repr=False)
+    identity_public_key: str = Field(min_length=40, max_length=64)
+    device_public_key: str = Field(min_length=40, max_length=64)
+
+class APNSRegistrationRequest(StrictRequest):
+    token:str=Field(...,min_length=32,max_length=200,pattern=r'^[0-9a-fA-F]+$')
+    environment:str=Field(...,pattern=r'^(sandbox|production)$')
+    @field_validator('token')
+    @classmethod
+    def normalize_device_token(cls,v):
+        if len(v)%2:raise ValueError('APNS device token must contain complete bytes')
+        return v.lower()
+class APNSRegistrationResponse(BaseModel): status:str; device_id:str
 
 class CreateDirectRequest(StrictRequest): peer_user_id:str=Field(...,min_length=36,max_length=36)
 class CreateGroupRequest(StrictRequest):
@@ -70,8 +88,9 @@ class ConversationMemberPublic(BaseModel):
 class LastMessagePreview(BaseModel): message_id:str; sender_device_id:str; message_type:str; created_at:Optional[str]=None
 class ConversationSummary(BaseModel):
     conversation_id:str; type:str; peer:Optional[UserPublic]=None; last_message:Optional[LastMessagePreview]=None
-    title:Optional[str]=None; server_id:Optional[str]=None; members:List[ConversationMemberPublic]=Field(default_factory=list)
+    title:Optional[str]=None; server_id:Optional[str]=None; server_name:Optional[str]=None; members:List[ConversationMemberPublic]=Field(default_factory=list)
     unread_count:int=0; pinned:bool=False; muted:bool=False; archived:bool=False; peer_last_read_at:Optional[str]=None
+    supports_read_marker:bool=True; peer_last_read_logical_message_id:Optional[str]=None
     request_status:str='accepted'; incoming_request:bool=False
 class ConversationListResponse(BaseModel): conversations:List[ConversationSummary]
 class ConversationSettingsRequest(StrictRequest):
@@ -82,6 +101,8 @@ class ConversationSettingsRequest(StrictRequest):
         return self
 class ConversationSettingsResponse(BaseModel):
     conversation_id:str; pinned:bool; muted:bool; archived:bool; unread_count:int=0; last_read_at:Optional[str]=None
+class ConversationReadRequest(StrictRequest):
+    message_id:str=Field(...,min_length=36,max_length=36)
 
 class SendMessageRequest(StrictRequest):
     logical_message_id:str=Field(...,min_length=36,max_length=36)
@@ -118,11 +139,17 @@ class SendMessageBatchRequest(StrictRequest):
 class MessageBatchResponse(BaseModel):
     messages:List['MessageResponse']
 
+class MessageDeliveryStatusResponse(BaseModel):
+    status: Literal['committed', 'not_found']
+
 class MessageResponse(BaseModel):
     message_id:str; logical_message_id:str; conversation_id:str; sender_device_id:str; recipient_device_id:Optional[str]=None
     ciphertext:str; nonce:str; e2ee_version:int=4; signed_prekey_id:Optional[int]=None; one_time_prekey_id:Optional[int]=None
     message_number:Optional[int]=None; ratchet_session_id:Optional[str]=None; ephemeral_public_key:Optional[str]=None; message_type:str; created_at:Optional[str]=None
-class MessageListResponse(BaseModel): messages:List[MessageResponse]; has_more:bool=False
+class MessageListResponse(BaseModel):
+    messages:List[MessageResponse]
+    has_more:bool=False
+    session_starts:List[MessageResponse]=Field(default_factory=list)
 
 class FriendRequestCreate(StrictRequest): user_id:str=Field(...,min_length=36,max_length=36)
 class FriendshipInfo(BaseModel):

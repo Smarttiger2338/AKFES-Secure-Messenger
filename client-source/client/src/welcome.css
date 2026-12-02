@@ -1,0 +1,142 @@
+/* The same folded form introduces the messenger at sign-in and in the inbox. */
+.akfes-shell .auth-shell.workspace-auth {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: clamp(20px, 5vh, 56px) clamp(20px, 5vw, 72px);
+  overflow: auto;
+  background: var(--workspace-background);
+  color-scheme: dark;
+}
+.auth-spread {
+  display: grid;
+  grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
+  flex: none;
+  width: min(100%, 960px);
+  min-height: 530px;
+  margin-block: auto;
+  background: var(--workspace-surface);
+  border: 1px solid var(--workspace-line);
+  border-radius: 26px;
+  overflow: hidden;
+  box-shadow: 0 28px 80px #030b0e40;
+}
+.workspace-welcome {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 16px;
+  overflow: hidden;
+  padding: clamp(24px, 3.2vw, 46px);
+  background: #101a1c;
+  color: #edf4f2;
+}
+.auth-sculpture {
+  position: absolute;
+  z-index: -2;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 50%;
+  user-select: none;
+}
+.workspace-welcome::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background: linear-gradient(180deg, #0a141827 0%, transparent 22% 74%, #061113b0);
+}
+.auth-wordmark { display: flex; flex-direction: column; align-items: start; gap: 1px; line-height: 1; }
+.auth-wordmark strong { font-size: clamp(32px, 3vw, 46px); font-weight: 650; letter-spacing: -.065em; }
+.auth-wordmark span { color: #c0d2d2; font-size: 16px; letter-spacing: -.025em; line-height: 1.4; }
+.workspace-welcome-footer { display: flex; align-items: center; gap: 8px; margin: 0; color: #d2e2df; font-size: 12px; line-height: 1.5; word-break: keep-all; }
+.workspace-welcome-footer svg { color: #acddcc; flex-shrink: 0; }
+.akfes-shell .auth-spread > .auth-card {
+  align-self: center;
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  padding: clamp(30px, 3.8vw, 54px);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.akfes-shell .auth-spread .workspace-auth-heading { font-size: 32px; font-weight: 650; letter-spacing: -.055em; }
+.akfes-shell .auth-spread .auth-mode-tabs button { border: 1px solid transparent; border-radius: 10px; background: transparent; }
+.akfes-shell .auth-spread .auth-mode-tabs button:hover { background: color-mix(in srgb, var(--workspace-raised) 65%, transparent); }
+.akfes-shell .auth-spread .auth-mode-tabs button.selected { background: var(--workspace-raised); border-color: var(--workspace-line); }
+.akfes-shell .auth-spread .auth-submit, .akfes-shell .empty-state button.empty-action {
+  background: var(--workspace-mint);
+  color: #132a25;
+  font-weight: 650;
+}
+.akfes-shell .auth-spread .auth-submit:hover:not(:disabled), .akfes-shell .empty-state button.empty-action:hover {
+  background: color-mix(in srgb, var(--workspace-mint) 84%, white);
+}
+.akfes-shell .auth-spread .auth-submit:disabled { opacity: .58; }
+.akfes-shell .auth-spread .auth-helper { color: var(--workspace-muted); }
+.auth-input-group { display: grid; gap: 6px; min-width: 0; }
+.registration-hint, .registration-feedback {
+  color: var(--workspace-muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+}
+.registration-hint.invalid, .registration-feedback { color: var(--akfes-danger, #ff9ba7); }
+.akfes-shell .auth-spread input[aria-invalid="true"] { border-color: var(--akfes-danger, #ff9ba7); }
+.registration-feedback { margin: 0; }
+
+.akfes-shell .empty-state {
+  gap: 8px;
+  background: radial-gradient(ellipse at 50% 45%, color-mix(in srgb, var(--workspace-mint) 5%, transparent), transparent 56%);
+}
+.empty-state .workspace-brand-field {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 160px;
+  height: 130px;
+  margin-bottom: 8px;
+}
+.empty-state .workspace-brand-field::before, .empty-state .workspace-brand-field::after {
+  content: "";
+  position: absolute;
+  width: 79px;
+  height: 79px;
+  border: 1px solid color-mix(in srgb, var(--workspace-mint) 16%, transparent);
+  border-radius: 20px;
+  transform: rotate(45deg);
+}
+.empty-state .workspace-brand-field::after { width: 105px; height: 105px; border-radius: 26px; opacity: .48; }
+.empty-state .akfes-brand-mark { width: 70px; height: 70px; }
+.akfes-shell .empty-state h2 { color: var(--workspace-text); font-size: clamp(23px, 2vw, 29px); font-weight: 600; letter-spacing: -.055em; }
+.akfes-shell .empty-state p { color: var(--workspace-muted); font-size: 14px; line-height: 1.75; word-break: keep-all; }
+.akfes-shell .empty-state button.empty-action { min-height: 44px; padding: 9px 13px; border: 0; border-radius: 12px; }
+.empty-action kbd { margin-left: 6px; padding: 2px 5px; border: 1px solid #142b2738; border-radius: 5px; font: inherit; font-size: 11px; }
+@media (hover: none) { .empty-action kbd { display: none; } }
+
+@media (max-width: 700px) {
+  .akfes-shell .auth-shell.workspace-auth { padding: max(16px, env(safe-area-inset-top)) 14px max(16px, env(safe-area-inset-bottom)); }
+  .auth-spread { grid-template-columns: minmax(0, 1fr); width: min(100%, 430px); min-height: 0; border-radius: 21px; }
+  .workspace-welcome { min-height: 128px; gap: 10px; padding: 21px 18px 16px; }
+  .auth-wordmark strong { font-size: 30px; }
+  .auth-wordmark span { font-size: 13px; }
+  .auth-sculpture { right: 0; left: auto; width: 51%; object-position: 50% 46%; mask-image: linear-gradient(90deg, transparent, black 34%); }
+  .workspace-welcome::after { background: linear-gradient(0deg, #07131450, transparent 40%); }
+  .workspace-welcome-footer { font-size: 11px; text-shadow: 0 1px 4px #04110f; }
+  .workspace-welcome-footer svg { width: 13px; height: 13px; }
+  .akfes-shell .auth-spread > .auth-card { padding: 24px 20px; }
+  .akfes-shell .auth-spread .workspace-auth-heading { font-size: 26px; }
+  .akfes-shell .auth-spread input:not([type="checkbox"]) { font-size: 16px; }
+}
+@media (min-width: 701px) and (max-height: 640px) {
+  .akfes-shell .auth-shell.workspace-auth { padding-block: 14px; }
+  .auth-spread { min-height: 420px; }
+  .akfes-shell .auth-spread > .auth-card { padding-block: 24px; }
+}

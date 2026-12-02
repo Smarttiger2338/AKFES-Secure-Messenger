@@ -1,7 +1,8 @@
 param(
-    [string]$IdentityFile = (Join-Path $env:USERPROFILE '.ssh\akfes-vultr'),
-    [string]$Server = 'api.akfes.kro.kr',
-    [string]$User = 'akfesadmin',
+    [string]$IdentityFile = $env:AKFES_DEPLOY_IDENTITY_FILE,
+    [string]$Server = $env:AKFES_DEPLOY_SERVER,
+    [string]$User = $env:AKFES_DEPLOY_USER,
+    [string]$ExpectedFingerprint = $env:AKFES_DEPLOY_HOST_FINGERPRINT,
     [switch]$ServerOnly,
     [switch]$BuildOnly,
     [ValidateRange(1, 20)]
@@ -12,13 +13,17 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $fullRelease = Join-Path $root 'BUILD_AND_DEPLOY_AKFES_VULTR.ps1'
 
-if ($ServerOnly -and $BuildOnly) { throw 'Choose either -ServerOnly or -BuildOnly, not both.' }
 foreach ($path in @($fullRelease)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required file is missing: $path" }
 }
 
-if (-not $BuildOnly -and -not (Test-Path -LiteralPath $IdentityFile -PathType Leaf)) { throw "SSH private key is missing: $IdentityFile" }
-$releaseArgs=@{Server=$Server;User=$User;IdentityFile=$IdentityFile;KeepReleaseCount=$KeepReleaseCount}
+$releaseArgs = @{
+    Server = $Server
+    User = $User
+    IdentityFile = $IdentityFile
+    ExpectedFingerprint = $ExpectedFingerprint
+    KeepReleaseCount = $KeepReleaseCount
+}
 if($ServerOnly){$releaseArgs.ServerOnly=$true}
 if($BuildOnly){$releaseArgs.BuildOnly=$true}
 & $fullRelease @releaseArgs

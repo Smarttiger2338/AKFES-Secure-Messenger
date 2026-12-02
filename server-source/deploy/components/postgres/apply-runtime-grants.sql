@@ -6,6 +6,8 @@ REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM akfes_auth, akfes_n
 
 -- Authentication/physical-auth service: account/device/session state only.
 GRANT SELECT, INSERT, UPDATE ON TABLE users, devices TO akfes_auth;
+GRANT DELETE ON TABLE push_registrations TO akfes_auth;
+GRANT SELECT (device_id) ON TABLE push_registrations TO akfes_auth;
 GRANT SELECT, INSERT, UPDATE ON TABLE arduino_grants TO akfes_auth;
 GRANT INSERT ON TABLE security_audit_events TO akfes_auth;
 -- SQLAlchemy uses INSERT ... RETURNING created_at for this model. PostgreSQL

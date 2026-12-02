@@ -1,0 +1,44 @@
+.akfes-shell .chat-peer-identity {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  gap: inherit;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.chat-peer-identity:hover strong, .chat-peer-identity:focus-visible strong { text-decoration: underline; text-underline-offset: 3px; }
+@media (max-width: 700px) {
+  .chat-peer-identity > .avatar { display: none; }
+}
+.peer-profile {
+  width: min(25rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem);
+  margin: auto;
+  padding: 0;
+  overflow-y: auto;
+  border: 1px solid var(--workspace-line);
+  border-radius: 20px;
+  color: var(--workspace-text);
+  background: var(--workspace-surface);
+  box-shadow: 0 20px 70px #0005;
+}
+.peer-profile::backdrop { background: #061317b8; }
+.peer-profile header { display: flex; align-items: center; justify-content: space-between; padding: 5px 10px 5px 20px; }
+.peer-profile header h2 { margin: 0; font-size: 1rem; }
+.peer-profile .peer-profile-close { display: grid; width: 44px; height: 44px; place-items: center; border: 0; background: transparent; color: inherit; }
+.peer-profile-cover { height: 6rem; background: linear-gradient(125deg, var(--workspace-raised), color-mix(in srgb, var(--peer-accent) 32%, var(--workspace-surface))); }
+.peer-profile img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.peer-profile-details { padding: 0 1.5rem 1.5rem; overflow-wrap: anywhere; }
+.peer-profile-avatar { position: relative; display: grid; place-items: center; width: 64px; height: 64px; margin-top: -30px; overflow: hidden; border: 3px solid var(--workspace-surface); border-radius: 50%; background: var(--workspace-raised); font-size: 1.5rem; }
+.peer-profile-details h3 { margin: .7rem 0 .15rem; font-size: 1.4rem; }
+.peer-profile-handle { margin: 0; color: var(--workspace-muted); }
+.peer-profile-status { margin: 1rem 0 0; font-weight: 600; }
+.peer-profile-bio { margin: .75rem 0 0; line-height: 1.6; }
+.peer-profile-feedback { padding: .5rem 1.25rem 1.5rem; }

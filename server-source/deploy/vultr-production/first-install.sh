@@ -27,24 +27,12 @@ find /opt/akfes/app/web -xdev -type f -exec chmod 0644 {} +
 find /opt/akfes/app -type f \( -name '*.sh' -o -name '*.env' -o -name '*.example' -o -name '*.yml' -o -name 'Caddyfile' \) \
   -exec sed -i 's/\r$//' {} +
 
+getent group akfesadmin >/dev/null || groupadd --system akfesadmin
 if [[ ! -f .env.production ]]; then
   install -o root -g akfesadmin -m 0640 .env.production.example .env.production
 fi
 
-# Arduino is an opt-in secret-chat factor.  Existing deployments created when
-# it was an account bootstrap requirement retain that old setting in their
-# persistent .env.production, so migrate it explicitly on every safe update.
-# Device proof-of-possession remains required independently.
-set_config_value() {
-  local key="$1" value="$2"
-  if grep -q "^${key}=" .env.production; then
-    sed -i "s|^${key}=.*|${key}=${value}|" .env.production
-  else
-    printf '%s=%s\n' "$key" "$value" >> .env.production
-  fi
-}
-set_config_value REQUIRE_FIRST_DEVICE_ARDUINO false
-set_config_value ARDUINO_ACTIONS "'[\"device.bootstrap\",\"device.approve\",\"device.revoke\",\"device.revoke_all\",\"arduino.connect\",\"arduino.pin_setup\",\"secret.gate_register\"]'"
+# Existing installations keep the hardware policy and action allowlist chosen by their operator.
 chown root:akfesadmin .env.production
 chmod 0640 .env.production
 chmod 0755 ./*.sh
@@ -72,6 +60,12 @@ fi
 # rate-limit identifiers. Never rotate it implicitly on a normal update.
 if ! grep -q '^SECRET_KEY=' /opt/akfes/secrets/production.env; then
   printf 'SECRET_KEY=%s\n' "$(openssl rand -hex 32)" >> /opt/akfes/secrets/production.env
+  chown root:akfesadmin /opt/akfes/secrets/production.env
+  chmod 640 /opt/akfes/secrets/production.env
+fi
+
+if ! grep -q '^APNS_TOKEN_ENCRYPTION_KEY=' /opt/akfes/secrets/production.env; then
+  printf 'APNS_TOKEN_ENCRYPTION_KEY=%s\n' "$(openssl rand -base64 32 | tr '+/' '-_')" >> /opt/akfes/secrets/production.env
   chown root:akfesadmin /opt/akfes/secrets/production.env
   chmod 640 /opt/akfes/secrets/production.env
 fi

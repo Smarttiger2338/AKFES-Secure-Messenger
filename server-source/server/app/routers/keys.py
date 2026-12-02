@@ -19,6 +19,10 @@ from app.services.conversation_policy import require_accepted_relationship
 
 router=APIRouter()
 
+def _utc_datetime(value:datetime)->datetime:
+    """Normalize SQLite's timezone-naive DateTime values to UTC."""
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
 async def _require_key_relationship(db:AsyncSession,current_user_id:str,target_user_id:str)->None:
     await require_accepted_relationship(db,current_user_id,target_user_id)
 
@@ -88,7 +92,7 @@ async def claim_device_prekey(user_id:str,device_id:str,current:tuple=Depends(ge
     if db.bind is not None and db.bind.dialect.name=='postgresql': lease_stmt=lease_stmt.with_for_update()
     lease=(await db.execute(lease_stmt)).scalar_one_or_none()
     # A claim lease prevents repeated requests from draining a target's one-time pool.
-    if lease and lease.expires_at>now:
+    if lease and _utc_datetime(lease.expires_at)>now:
         otp=(await db.execute(select(PreKey).where(PreKey.device_id==device_id,PreKey.prekey_id==lease.prekey_id,PreKey.kind=='one_time'))).scalar_one_or_none()
         if otp: return await _bundle(db,target,otp)
     unused=(await db.execute(select(func.count()).select_from(PreKey).where(
@@ -116,7 +120,7 @@ async def prekey_status(current:tuple=Depends(get_current_user),db:AsyncSession=
     unused=(await db.execute(select(func.count()).select_from(PreKey).where(PreKey.device_id==device.device_id,PreKey.kind=='one_time',PreKey.used.is_(False)))).scalar_one()
     signed=await _signed(db,device.device_id)
     signed_age=None
-    if signed and signed.created_at: signed_age=max(0,(datetime.now(timezone.utc)-signed.created_at).days)
+    if signed and signed.created_at: signed_age=max(0,(datetime.now(timezone.utc)-_utc_datetime(signed.created_at)).days)
     return {'unused_one_time':unused,'minimum_recommended':settings.PREKEY_MIN_RESERVE,'signed_prekey_age_days':signed_age,'rotate_signed_prekey':signed_age is None or signed_age>=settings.PREKEY_SIGNED_MAX_AGE_DAYS}
 
 @router.post('/prekeys',status_code=201)

@@ -1,0 +1,74 @@
+map $http_origin $friend_origin_ok {
+    default 0;
+    "" 1;
+    "${AKFES_FRIEND_ORIGIN}" 1;
+}
+map "$request_method:$http_origin" $friend_write_ok {
+    default 1;
+    "~^(POST|PUT|PATCH|DELETE):$" 0;
+}
+map $http_upgrade $friend_upgrade {
+    default close;
+    websocket upgrade;
+}
+
+server {
+    listen ${AKFES_FRIEND_BIND}:8080 default_server;
+    server_name _;
+    access_log off;
+    return 404;
+}
+server {
+    listen ${AKFES_FRIEND_BIND}:8080;
+    server_name ${AKFES_FRIEND_HOST};
+    root /usr/share/nginx/html;
+    client_max_body_size 26m;
+    server_tokens off;
+    access_log off;
+    if ($friend_origin_ok = 0) { return 403; }
+    if ($friend_write_ok = 0) { return 403; }
+
+    add_header Cache-Control "no-store" always;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Permissions-Policy "camera=(self), microphone=(self), display-capture=(), serial=(), usb=()" always;
+    add_header Content-Security-Policy "default-src 'self'; connect-src 'self' wss://$http_host; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
+
+    # Resolve the service at request time so API replacement cannot strand an
+    # existing friend-web container on an old Docker IP.
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $friend_upstream "friend-api:8000";
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For "";
+    proxy_set_header X-Real-IP "";
+    proxy_set_header Forwarded "";
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $friend_upgrade;
+    proxy_read_timeout 120s;
+
+    location = / { try_files /index.html =404; }
+    location = /index.html { try_files $uri =404; }
+    location = /favicon.svg { try_files $uri =404; }
+    location = /manifest.webmanifest { try_files $uri =404; }
+    location ~ ^/(assets|brand)/ { try_files $uri =404; }
+    location = /ws {
+        if ($http_origin != "${AKFES_FRIEND_ORIGIN}") { return 403; }
+        proxy_pass http://$friend_upstream;
+    }
+
+    # Only browser messenger operations. The account menu quietly omits admin.
+    location = /api/admin/status { return 403; }
+    location ~ ^/api/auth/(register|login|logout|refresh|device-status|device-challenge)$ { proxy_pass http://$friend_upstream; }
+    location = /api/users/search { proxy_pass http://$friend_upstream; }
+    location ~ ^/api/(conversations|files|social)(/|$) { proxy_pass http://$friend_upstream; }
+    location ~ "^/api/keys/(prekeys|status/prekeys|[a-zA-Z0-9-]{36}(/[a-zA-Z0-9-]{36}/claim)?)$" { proxy_pass http://$friend_upstream; }
+    location ~ "^/api/profile/(me|[a-zA-Z0-9-]{36}/(avatar|card))$" { proxy_pass http://$friend_upstream; }
+    location = /api/profile/me/contact-sharing { proxy_pass http://$friend_upstream; }
+    location = /api/devices { proxy_pass http://$friend_upstream; }
+    location ~ "^/api/auth/devices/[a-fA-F0-9-]{36}/confirm$" { proxy_pass http://$friend_upstream; }
+    location = /api/security/audit { proxy_pass http://$friend_upstream; }
+    location / { return 404; }
+}
