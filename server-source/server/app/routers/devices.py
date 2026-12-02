@@ -1,19 +1,14 @@
 from datetime import datetime, timezone
 import hashlib
 
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import delete, select
+from fastapi import APIRouter, Depends
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.audit import record_security_event
 from app.core.database import get_db
-from app.core.device_approval import activate_pending_device, approval_code, trusted_approval_available
 from app.core.security import get_current_user
 from app.models import schemas
 from app.models.device import Device
-from app.models.push import PushRegistration
-from app.core.high_risk import require_arduino_grant
-from app.realtime import event_bus
 
 router = APIRouter()
 
@@ -22,14 +17,14 @@ def fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
 
 
-def device_info(device: Device, current_device_id: str) -> schemas.DeviceInfo:
-    displayed_identity = device.pending_identity_public_key or device.identity_public_key
+def device_info(device: Device, current_device_id: str, hardware_approval: bool = False) -> schemas.DeviceInfo:
+    displayed_identity = device.identity_public_key
     return schemas.DeviceInfo(
         device_id=device.device_id,
         device_name=device.device_name,
         identity_public_key=displayed_identity,
-        device_public_key=device.pending_device_public_key or device.device_public_key,
-        device_key_signature=device.pending_device_key_signature or device.device_key_signature,
+        device_public_key=device.device_public_key,
+        device_key_signature=device.device_key_signature,
         status=device.status,
         key_fingerprint=fingerprint(displayed_identity),
         created_at=device.created_at.isoformat() if device.created_at else None,
@@ -38,8 +33,7 @@ def device_info(device: Device, current_device_id: str) -> schemas.DeviceInfo:
         key_changed_at=device.key_changed_at.isoformat() if device.key_changed_at else None,
         is_current=device.device_id == current_device_id,
         arduino_configured=bool(device.arduino_pin_key_wrapped),
-        trusted_approval_available=trusted_approval_available(device),
-        approval_code=approval_code(device),
+        trusted_approval_available=hardware_approval and device.status == 'pending' and device.revoked_at is None,
     )
 
 
@@ -51,70 +45,4 @@ async def list_devices(current: tuple = Depends(get_current_user), db: AsyncSess
         select(Device).where(Device.user_id == user.id).order_by(Device.created_at.desc())
     )
     devices = result.scalars().all()
-    return schemas.DeviceListResponse(devices=[device_info(d, current_device.device_id) for d in devices])
-
-
-@router.post("/{device_id}/approve", response_model=schemas.DeviceActionResponse)
-async def approve_device(device_id: str, current: tuple = Depends(require_arduino_grant("device.approve")), db: AsyncSession = Depends(get_db)):
-    user, current_device = current
-    if current_device.device_id == device_id:
-        raise HTTPException(status_code=400, detail="Current device is already trusted")
-    result = await db.execute(select(Device).where(Device.device_id == device_id, Device.user_id == user.id).with_for_update())
-    device = result.scalar_one_or_none()
-    if device is None or device.revoked_at is not None:
-        raise HTTPException(status_code=404, detail="Device not found")
-    if device.status == "approved":
-        return schemas.DeviceActionResponse(status="ok", device_id=device_id, message="Device already approved")
-    return await activate_pending_device(db, device, current_device, "arduino")
-
-
-@router.post("/{device_id}/revoke", response_model=schemas.DeviceActionResponse)
-async def revoke_device(device_id: str, current: tuple = Depends(require_arduino_grant("device.revoke")), db: AsyncSession = Depends(get_db)):
-    user, current_device = current
-    if current_device.device_id == device_id:
-        raise HTTPException(status_code=400, detail="Use logout for the current device")
-    result = await db.execute(select(Device).where(Device.device_id == device_id, Device.user_id == user.id))
-    device = result.scalar_one_or_none()
-    if device is None:
-        raise HTTPException(status_code=404, detail="Device not found")
-    device.status = "revoked"
-    device.revoked_at = datetime.now(timezone.utc)
-    device.session_version += 1
-    device.pending_identity_public_key = None
-    device.pending_device_public_key = None
-    device.pending_device_key_signature = None
-    await db.execute(delete(PushRegistration).where(PushRegistration.device_id==device_id))
-    await record_security_event(db,"device.revoke","allowed",user_id=user.id,device_id=current_device.device_id,target_device_id=device_id)
-    await db.flush()
-    await db.commit()
-    await event_bus.publish_to_user(user.id, {'type':'device_revoked','device_id':device_id})
-    return schemas.DeviceActionResponse(status='revoked', device_id=device_id, message='Device revoked')
-
-
-@router.post("/revoke-all-except-current", response_model=schemas.DeviceActionResponse)
-async def revoke_all_except_current(current: tuple = Depends(require_arduino_grant("device.revoke_all")), db: AsyncSession = Depends(get_db)):
-    user, current_device = current
-    result = await db.execute(
-        select(Device).where(Device.user_id == user.id, Device.device_id != current_device.device_id, Device.revoked_at.is_(None))
-    )
-    devices = list(result.scalars().all())
-    revoked_ids: list[str] = []
-    for device in devices:
-        device.status = "revoked"
-        device.revoked_at = datetime.now(timezone.utc)
-        device.session_version += 1
-        device.pending_identity_public_key = None
-        device.pending_device_public_key = None
-        device.pending_device_key_signature = None
-        await db.execute(delete(PushRegistration).where(PushRegistration.device_id==device.device_id))
-        revoked_ids.append(device.device_id)
-    await record_security_event(db,"device.revoke_all","allowed",user_id=user.id,device_id=current_device.device_id,details=f"revoked_count={len(revoked_ids)}")
-    await db.flush()
-    await db.commit()
-    for did in revoked_ids:
-        await event_bus.publish_to_user(user.id, {"type": "device_revoked", "device_id": did})
-    return schemas.DeviceActionResponse(
-        status="revoked",
-        device_id=current_device.device_id,
-        message=f"Revoked {len(revoked_ids)} other device(s)",
-    )
+    return schemas.DeviceListResponse(devices=[device_info(d, current_device.device_id, user.arduino_device_approval) for d in devices])

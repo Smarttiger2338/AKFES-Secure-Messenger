@@ -16,14 +16,20 @@ function testInvitation(page: Page): string {
 }
 const password = "AKFES-E2E-Password-2026!";
 
-async function register(page: Page, username: string, entry = "/", contact?: string) {
+async function register(page: Page, username: string, entry = "/", contact?: string, setupBoard = false) {
   const fragment = contact ? "#contact=" + encodeURIComponent(contact) : "";
   await page.goto(`${entry}?test-client=${encodeURIComponent(username)}${fragment}`);
   await page.getByRole("button", { name: "회원가입" }).click();
   await page.getByLabel("아이디", { exact: true }).fill(username);
   await page.getByLabel("비밀번호", { exact: true }).fill(password);
   await page.getByLabel("초대 코드").fill(testInvitation(page));
+  if (setupBoard) await page.getByLabel("가입 후 등록하기").check();
   await page.getByRole("button", { name: "계정 만들기" }).click();
+  if (setupBoard) {
+    const dialog = page.getByRole("dialog", {name: "비밀채팅용 Arduino"});
+    await expect(dialog).toContainText("Windows 앱에 같은 계정으로 로그인");
+    await dialog.getByRole("button", {name: "닫기"}).click();
+  }
   await expect(page.getByLabel("대화 또는 사용자 검색")).toBeVisible({ timeout: 20_000 });
   await expect(page.getByText("온라인", { exact: true })).toBeVisible({ timeout: 10_000 });
 }
@@ -380,7 +386,7 @@ test("verified own devices synchronize outgoing text without trusting an unverif
     }
     await register(first, username, process.env.AKFES_TEST_TRUSTED_WEB_URL || "/");
     const inbox = bob.waitForRequest(req => new URL(req.url()).pathname === "/api/conversations" && req.method() === "GET");
-    await register(bob, peer);
+    await register(bob, peer, "/", undefined, true);
     // Split-service installations serve conversation and authentication APIs on different origins.
     const api = new URL((await inbox).url()).origin;
     await first.getByLabel("대화 또는 사용자 검색").fill(peer);
@@ -394,58 +400,11 @@ test("verified own devices synchronize outgoing text without trusting an unverif
     await second.goto("/");
     await second.getByLabel("아이디", { exact: true }).fill(username);
     await second.getByLabel("비밀번호", { exact: true }).fill(password);
-    const pending = second.waitForResponse(response => response.url().endsWith("/api/auth/login") && response.status() === 200);
-    await second.getByRole("button", { name: "로그인", exact: true }).last().click();
-    const pendingResponse = await pending;
-    const pendingAuth = await pendingResponse.json();
-    expect(pendingAuth.requires_approval).toBe(true);
-    const pendingHeaders = {Authorization: "Bearer " + pendingAuth.session_token};
-    const history = await second.request.get(api + "/api/conversations", {headers: pendingHeaders});
-    expect(history.status()).toBe(403);
-
-    const displayed = second.locator('code[aria-label="승인 확인 코드"]');
-    await expect(displayed).toHaveText(/^[0-9A-F]{8}$/);
-    const refreshed = second.waitForResponse(response => new URL(response.url()).pathname === "/api/auth/device-status");
-    await second.getByRole("button", {name: "확인 코드 새로고침"}).click();
-    expect((await refreshed).ok()).toBe(true);
-    await expect(second.getByRole("status")).toContainText("현재 확인 코드");
-    const code = (await displayed.innerText()).trim();
-    await first.getByRole("button", {name: "메뉴", exact: true}).click();
-    await first.getByRole("button", {name: "신뢰 장치", exact: true}).click();
-    const devices = first.getByRole("dialog", {name: "신뢰 장치 관리"});
-    await devices.getByRole("button", {name: "이 장치 승인"}).click();
-    await expect(devices).not.toContainText(code);
-    const typedCode = devices.getByLabel("새 장치의 확인 코드");
-    const currentPassword = devices.getByLabel("계정 비밀번호");
-    const confirm = devices.getByRole("button", {name: "승인하기", exact: true});
-    const confirmPath = "/api/auth/devices/" + pendingAuth.device_id + "/confirm";
-    const confirmation = () => first.waitForResponse(response => new URL(response.url()).pathname === confirmPath);
-    const wrongCode = (code[0] === "0" ? "1" : "0") + code.slice(1);
-    await typedCode.fill(wrongCode);
-    await currentPassword.fill(password);
-    const refused = confirmation();
-    await confirm.click();
-    expect((await refused).status()).toBeGreaterThanOrEqual(400);
-    await expect(currentPassword).toHaveValue("");
-    expect((await second.request.get(api + "/api/conversations", {headers: pendingHeaders})).status()).toBe(403);
-    await typedCode.fill(code);
-    await currentPassword.fill(password);
-    const accepted = confirmation();
-    await confirm.click();
-    expect((await accepted).ok()).toBe(true);
-    await expect(devices.getByRole("status")).toContainText("장치를 승인했습니다");
-    await devices.getByRole("button", {name: "닫기", exact: true}).click();
-    await expect(devices).toBeHidden();
-    expect((await second.request.get(api + "/api/conversations", {headers: pendingHeaders})).status()).toBe(401);
-    await second.getByRole("button", { name: "승인 후 다시 로그인" }).click();
-    await second.getByLabel("아이디", { exact: true }).fill(username);
-    await second.getByLabel("비밀번호", { exact: true }).fill(password);
     const admitted = second.waitForResponse(response => response.url().endsWith("/api/auth/login") && response.ok());
     await second.getByRole("button", { name: "로그인", exact: true }).last().click();
-    await expect(second.getByText("온라인", { exact: true })).toBeVisible({ timeout: 15_000 });
     const auth = await (await admitted).json();
-    expect(auth.device_id).toBe(pendingAuth.device_id);
-    expect(auth.requires_approval).toBe(false);
+    expect(auth).toMatchObject({requires_approval: false, arduino_device_approval: false, arduino_setup_required: true});
+    await expect(second.getByText("온라인", { exact: true })).toBeVisible({timeout: 15_000});
     const headers = {Authorization: "Bearer " + auth.session_token};
     const keys = await second.request.get(api + "/api/keys/" + auth.user_id, {headers});
     expect(keys.ok()).toBe(true);
@@ -469,13 +428,212 @@ test("verified own devices synchronize outgoing text without trusting an unverif
       await expect(comparison).toBeHidden();
       await dialog.getByRole("button", { name: "닫기" }).click();
     };
+    await second.getByRole("button", {name: "보안 옵션"}).click();
+    await second.getByRole("button", {name: "비밀채팅용 Arduino 등록"}).click();
+    const enrollment = second.getByRole("dialog", {name: "비밀채팅용 Arduino"});
+    await expect(enrollment).toContainText("Windows 앱에 같은 계정으로 로그인");
+    await enrollment.getByRole("button", {name: "닫기"}).click();
+    await second.getByRole("button", {name: "보안 옵션"}).click();
     await confirmOwn(first); await confirmOwn(second);
     const text = "다른 내 장치에도 안전하게 동기화 🔐";
     await first.getByLabel("메시지", { exact: true }).fill(text);
     await first.getByRole("button", { name: "메시지 전송", exact: true }).click();
     await expect(second.getByText(text, { exact: true })).toBeVisible({ timeout: 15_000 });
     await expect(second.locator("article.bubble.mine").filter({ hasText: text })).toHaveCount(1);
+
+    await first.getByRole("button", {name: "메뉴", exact: true}).click();
+    await first.getByRole("button", {name: "기기 관리", exact: true}).click();
+    const devices = first.getByRole("dialog", {name: "기기 관리"});
+    const policy = devices.getByRole("region", {name: "새 기기 로그인 설정"});
+    await expect(policy.getByText("꺼짐")).toBeVisible();
+    await expect(policy.getByRole("button", {name: "Arduino 먼저 등록"})).toBeVisible();
+    const target = devices.locator(".device-card").filter({hasText: auth.device_id});
+    await target.getByRole("button", {name: /연결 해제$/}).click();
+    const currentPassword = devices.getByLabel("계정 비밀번호");
+    const revokePath = "/api/auth/devices/" + auth.device_id + "/revoke";
+    const revoked = () => first.waitForResponse(res => new URL(res.url()).pathname === revokePath);
+    await currentPassword.fill("wrong-test-password");
+    let response = revoked();
+    await devices.getByRole("button", {name: "연결 해제 확인"}).click();
+    expect((await response).status()).toBe(403);
+    await expect(devices.getByRole("alert")).toBeVisible();
+    await currentPassword.fill(password);
+    response = revoked();
+    await devices.getByRole("button", {name: "연결 해제 확인"}).click();
+    expect((await response).ok()).toBe(true);
+    await expect(target).toContainText("연결 해제됨");
+    expect(hardwareRequests.filter(path => path !== "/api/arduino/enrollment-status")).toEqual([]);
   } finally { await Promise.all(contexts.map(context => context.close())); }
+});
+
+test("optional Arduino login checks keep the policy unchanged on cancellation and isolate pending sessions", async ({ browser }) => {
+  test.skip(!process.env.AKFES_TEST_INVITE, "Requires an explicit test server invitation");
+  const owner = await browser.newPage();
+  const newcomer = await browser.newPage();
+  const username = "board-policy-" + Date.now().toString(36);
+  try {
+    // Supply the USB picker cancellation and the account's registered-board flag. No physical board is required.
+    await owner.addInitScript(() => Object.defineProperty(navigator, "serial", {value: {
+      requestPort: async () => { throw new DOMException("No port selected", "NotFoundError"); },
+    }}));
+    await register(owner, username);
+    await owner.route("**/api/auth/device-status", async route => {
+      const response = await route.fetch();
+      await route.fulfill({response, json: {...await response.json(), arduino_setup_required: false}});
+    });
+    const protectedRequests: string[] = [];
+    owner.on("request", request => {
+      const path = new URL(request.url()).pathname;
+      if (path === "/api/auth/device-approval-policy" || path.startsWith("/api/arduino/")) protectedRequests.push(path);
+    });
+    await owner.getByRole("button", {name: "메뉴", exact: true}).click();
+    await owner.getByRole("button", {name: "기기 관리", exact: true}).click();
+    const devices = owner.getByRole("dialog", {name: "기기 관리"});
+    const policy = devices.getByRole("region", {name: "새 기기 로그인 설정"});
+    await expect(policy.getByText("꺼짐")).toBeVisible();
+    await policy.getByRole("button", {name: "Arduino 확인 켜기"}).click();
+    await expect(devices.getByText(/보드를 분실하면/)).toBeVisible();
+    const confirm = devices.getByRole("button", {name: "Arduino로 확인"});
+    await expect(confirm).toBeDisabled();
+    await devices.getByLabel("계정 비밀번호").fill(password);
+    await confirm.click();
+    await expect(devices.getByRole("alert")).toBeVisible();
+    await devices.getByRole("button", {name: "취소"}).click();
+    await expect(policy.getByText("꺼짐")).toBeVisible();
+    expect(protectedRequests).toEqual([]);
+
+    // Feed a pending response to the second browser and ensure it cannot enter the workspace.
+    await newcomer.route("**/api/auth/login", async route => {
+      const response = await route.fetch();
+      expect(response.ok()).toBe(true);
+      await route.fulfill({response, json: {...await response.json(), requires_approval: true,
+        arduino_device_approval: true, approval_code: "A1B2C3D4"}});
+    }, {times: 1});
+    const workspaceRequests: string[] = [];
+    newcomer.on("request", request => {
+      const path = new URL(request.url()).pathname;
+      if (path === "/api/conversations" || path.startsWith("/api/keys/")) workspaceRequests.push(path);
+    });
+    newcomer.on("websocket", socket => {
+      if (new URL(socket.url()).pathname === "/ws") workspaceRequests.push("/ws");
+    });
+    await newcomer.goto("/");
+    await newcomer.getByLabel("아이디", {exact: true}).fill(username);
+    const newPassword = newcomer.getByLabel("비밀번호", {exact: true});
+    await newPassword.fill(password);
+    await newcomer.getByRole("button", {name: "로그인", exact: true}).last().click();
+    await expect(newcomer.getByLabel("새 기기 확인 코드")).toHaveText("A1B2C3D4");
+    await expect(newcomer.getByLabel("대화 또는 사용자 검색")).toHaveCount(0);
+    await newcomer.getByRole("button", {name: "로그인으로 돌아가기"}).click();
+    expect(workspaceRequests).toEqual([]);
+    await expect(newPassword).toBeEmpty();
+    await newPassword.fill(password);
+    await newcomer.getByRole("button", {name: "로그인", exact: true}).last().click();
+    await expect(newcomer.getByText("온라인", {exact: true})).toBeVisible({timeout: 15000});
+  } finally {
+    await Promise.all([owner.close(), newcomer.close()]);
+  }
+});
+
+test("a registered test board enables login approval, confirms another device and restores password-only login", async ({ browser }) => {
+  test.skip(process.env.AKFES_TEST_SERIAL_BOARD !== "1", "Requires the isolated Vite and Redis browser smoke fixture");
+  test.setTimeout(60000);
+  const [owner, newcomer, third] = await Promise.all([browser.newPage(), browser.newPage(), browser.newPage()]);
+  const username = "board-check-" + Date.now().toString(36);
+  try {
+    const created = owner.waitForResponse(res => res.url().endsWith("/api/auth/register") && res.ok());
+    await register(owner, username);
+    const {user_id: userId, device_id: deviceId, session_token: token} = await (await created).json();
+    // Use the signed-in browser's own device key. Only firmware flashing, keypad and USB are simulated.
+    const committed = await owner.evaluate(async ({session, password}) => {
+      const apiPath = "/src/api.ts", cryptoPath = "/src/crypto.ts";
+      const api = await import(apiPath) as typeof import("../../src/api");
+      const {signDeviceProof} = await import(cryptoPath) as typeof import("../../src/crypto");
+      const challenge = await api.firstEnrollmentChallenge(session);
+      const signed = await signDeviceProof(session.username, challenge.challenge_id, challenge.nonce, session.deviceId);
+      const setup = await api.startFirstEnrollment(session, password, challenge.challenge_id, signed);
+      const rawKey = crypto.getRandomValues(new Uint8Array(32));
+      const boardKey = await crypto.subtle.importKey("raw", rawKey, {name: "HMAC", hash: "SHA-256"}, false, ["sign"]);
+      const hex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+      const result = await api.commitArduinoPinProvisioning(session, setup.setup_id, hex(rawKey));
+      rawKey.fill(0);
+      Object.defineProperty(navigator, "serial", {value: {
+        requestPort: async () => {
+          let readable: ReadableStream<Uint8Array>;
+          let writable: WritableStream<Uint8Array>;
+          return {
+            async open() {
+              let reader: ReadableStreamDefaultController<Uint8Array>;
+              readable = new ReadableStream({start(controller) {reader = controller;}});
+              writable = new WritableStream({async write(command) {
+                const match = /^AUTH ([a-f0-9]{64})\n$/.exec(new TextDecoder().decode(command));
+                if (!match) throw new Error("Unexpected test board command");
+                const proof = await crypto.subtle.sign("HMAC", boardKey, new TextEncoder().encode(match[1]));
+                reader.enqueue(new TextEncoder().encode("RESPONSE " + hex(new Uint8Array(proof)) + "\n"));
+              }});
+            },
+            async close() {},
+            get readable() {return readable;}, get writable() {return writable;},
+          };
+        },
+      }});
+      return result.status;
+    }, {session: {userId, deviceId, username, token}, password});
+    expect(committed).toBe("configured");
+
+    await owner.getByRole("button", {name: "메뉴", exact: true}).click();
+    await owner.getByRole("button", {name: "기기 관리", exact: true}).click();
+    const devices = owner.getByRole("dialog", {name: "기기 관리"});
+    const policy = devices.getByRole("region", {name: "새 기기 로그인 설정"});
+    const changePolicy = async (enabled: boolean) => {
+      await policy.getByRole("button", {name: enabled ? "Arduino 확인 켜기" : "Arduino 확인 끄기"}).click();
+      await devices.getByLabel("계정 비밀번호").fill(password);
+      const updated = owner.waitForResponse(res => res.url().endsWith("/api/auth/device-approval-policy"));
+      await devices.getByRole("button", {name: "Arduino로 확인"}).click();
+      expect(await (await updated).json()).toEqual({enabled});
+      await expect(policy.getByText(enabled ? "켜짐" : "꺼짐", {exact: true})).toBeVisible();
+    };
+    const signIn = async (page: Page) => {
+      await page.getByLabel("아이디", {exact: true}).fill(username);
+      await page.getByLabel("비밀번호", {exact: true}).fill(password);
+      const result = page.waitForResponse(res => res.url().endsWith("/api/auth/login"));
+      await page.getByRole("button", {name: "로그인", exact: true}).last().click();
+      return result;
+    };
+
+    await expect(policy.getByText("꺼짐")).toBeVisible();
+    await changePolicy(true);
+    await newcomer.goto("/");
+    const firstLogin = await signIn(newcomer);
+    const pending = await firstLogin.json();
+    expect(pending.requires_approval).toBe(true);
+    const code = newcomer.getByLabel("새 기기 확인 코드");
+    await expect(code).toHaveText(/^[0-9A-F]{8}$/);
+    await expect(newcomer.getByLabel("대화 또는 사용자 검색")).toHaveCount(0);
+
+    await devices.getByRole("button", {name: "새로고침"}).click();
+    const target = devices.locator(".device-card").filter({hasText: pending.device_id});
+    await target.getByRole("button", {name: "새 기기 로그인 확인"}).click();
+    await devices.getByLabel("새 기기 확인 코드").fill((await code.innerText()).trim());
+    await devices.getByLabel("계정 비밀번호").fill(password);
+    const confirmation = owner.waitForResponse(res => res.url().endsWith("/" + pending.device_id + "/confirm"));
+    await devices.getByRole("button", {name: "Arduino로 확인"}).click();
+    expect((await confirmation).ok()).toBe(true);
+    await expect(target).toContainText("연결됨");
+    await newcomer.getByRole("button", {name: "확인 상태 새로고침"}).click();
+    const sameDeviceLogin = await signIn(newcomer);
+    const approved = await sameDeviceLogin.json();
+    expect(approved).toMatchObject({requires_approval: false, arduino_device_approval: true, device_id: pending.device_id});
+    expect(sameDeviceLogin.request().postDataJSON().identity_public_key).toBe(firstLogin.request().postDataJSON().identity_public_key);
+    await expect(newcomer.getByText("온라인", {exact: true})).toBeVisible();
+    await changePolicy(false);
+    await third.goto("/");
+    const afterDisable = await (await signIn(third)).json();
+    expect(afterDisable).toMatchObject({requires_approval: false, arduino_device_approval: false, arduino_setup_required: false});
+    await expect(third.getByText("온라인", {exact: true})).toBeVisible();
+  } finally {
+    await Promise.all([owner.close(), newcomer.close(), third.close()]);
+  }
 });
 
 test("an older web client reads reply bodies and files and can reopen them after upgrading", async ({ browser }) => {

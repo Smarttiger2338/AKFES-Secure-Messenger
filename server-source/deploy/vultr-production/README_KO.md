@@ -36,7 +36,7 @@ sudo ./first-install.sh
 
 초대 코드는 서버의 `/opt/akfes/secrets/registration-invite.txt`에만 저장됩니다. 클라이언트 패키지에 포함하면 안 됩니다.
 
-기본 설정에서는 기존 신뢰 장치에서 계정 비밀번호와 새 장치의 확인 코드로 추가 장치를 승인합니다. 모든 장치 승인에 아두이노를 사용하려면 `.env.production`에서 `REQUIRE_FIRST_DEVICE_ARDUINO=true`로 설정하세요. 재설치와 업데이트는 기존 하드웨어 승인 설정을 보존합니다.
+새 계정은 보드 없이 가입하고 로그인합니다. 보드 등록과 새 기기 로그인 2차 인증은 사용자가 각각 선택합니다. 기존 설치를 올릴 때는 스키마를 갱신하는 동안 이전 `REQUIRE_FIRST_DEVICE_ARDUINO` 값을 보존하세요. 이전에 하드웨어 승인을 요구했고 사용 가능한 보드가 있는 계정에는 기존 보호 수준을 한 번 이관합니다. SQL로 직접 마이그레이션한다면 012 스크립트의 `akfes.legacy_hardware_approval` 안내를 따르세요.
 
 ## 이후 서버 업데이트
 

@@ -7,7 +7,7 @@ final class AuthStore: ObservableObject {
     @Published private(set) var isRestoring = true
     @Published private(set) var isBusy = false
     @Published var message: String?
-    @Published private(set) var canForgetDevice = false
+    @Published var offersArduinoRegistration = false
     @Published private(set) var canRetryRestore = false
 
     private let keychain = KeychainStore()
@@ -25,7 +25,7 @@ final class AuthStore: ObservableObject {
         guard !isBusy, !isRestoring else { return }
         isBusy = true
         message = nil
-        canForgetDevice = false
+        offersArduinoRegistration = false
         canRetryRestore = false
         defer { isBusy = false }
 
@@ -44,42 +44,37 @@ final class AuthStore: ObservableObject {
                     identity: identity
                 )
             case .login:
-                let deviceID = try storedDeviceID(username: normalized)
-                var challengeID: String?
-                var proof: String?
-                if let deviceID {
-                    let challenge = try await client.challenge(username: normalized, deviceID: deviceID)
-                    challengeID = challenge.challengeID
-                    proof = try identityStore.signDeviceProof(
-                        challengeID: challenge.challengeID,
-                        username: normalized,
-                        deviceID: deviceID,
-                        nonce: challenge.nonce
-                    )
+                func signIn(deviceID: String?) async throws -> AuthResponse {
+                    var challengeID: String?
+                    var proof: String?
+                    if let deviceID {
+                        let challenge = try await client.challenge(username: normalized, deviceID: deviceID)
+                        challengeID = challenge.challengeID
+                        proof = try identityStore.signDeviceProof(challengeID: challenge.challengeID,
+                            username: normalized, deviceID: deviceID, nonce: challenge.nonce)
+                    }
+                    return try await client.login(username: normalized, password: password, deviceID: deviceID,
+                        challengeID: challengeID, deviceProof: proof, identity: identity)
                 }
-                response = try await client.login(
-                    username: normalized,
-                    password: password,
-                    deviceID: deviceID,
-                    challengeID: challengeID,
-                    deviceProof: proof,
-                    identity: identity
-                )
+                let storedID = try storedDeviceID(username: normalized)
+                do {
+                    response = try await signIn(deviceID: storedID)
+                } catch APIRequestError.deviceProofRequired(let knownID) where storedID == nil {
+                    response = try await signIn(deviceID: knownID)
+                }
             }
             try persist(response.session())
             try keychain.write(Data(response.deviceID.utf8), account: bindingAccount(response.username))
             SessionCredentials.shared.begin(response.sessionToken)
             sessionGeneration = UUID()
+            offersArduinoRegistration = mode == .register && !response.requiresApproval && response.arduinoSetupRequired
             session = response.session()
             startRenewal()
             message = response.requiresApproval
                 ? "이 기기는 기존 승인 장치의 확인을 기다리고 있습니다."
                 : "안전하게 로그인했습니다."
         } catch {
-            let text = friendlyMessage(error)
-            message = text
-            canForgetDevice = text.localizedCaseInsensitiveContains("폐기")
-                || text.localizedCaseInsensitiveContains("revoked")
+            message = friendlyMessage(error)
         }
     }
 
@@ -107,6 +102,8 @@ final class AuthStore: ObservableObject {
                case let .http(status, _) = apiError, status == 401 {
                 isBusy = false
                 clearLocalSession()
+                message = "장치 상태가 바뀌었습니다. 비밀번호로 다시 로그인하세요."
+                return
             }
             message = friendlyMessage(error)
         }
@@ -120,13 +117,6 @@ final class AuthStore: ObservableObject {
         message = "로그아웃했습니다."
         defer { isBusy = false }
         try? await APIClient().logout(token: token)
-    }
-
-    func forgetCurrentDeviceBinding(username: String) {
-        let normalized = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        try? keychain.delete(bindingAccount(normalized))
-        canForgetDevice = false
-        message = "이 기기의 이전 장치 연결을 지웠습니다. 다시 로그인하면 새 장치 승인이 시작됩니다."
     }
 
     func retrySessionRestore() async {
@@ -187,6 +177,7 @@ final class AuthStore: ObservableObject {
     }
 
     private func clearLocalSession() {
+        offersArduinoRegistration = false
         canRetryRestore = false
         sessionGeneration = UUID()
         renewalTask?.cancel()
@@ -239,7 +230,7 @@ final class AuthStore: ObservableObject {
         switch raw {
         case "Invalid credentials": return "아이디 또는 비밀번호가 올바르지 않습니다."
         case "Registration is not available": return "현재 이 계정으로 가입할 수 없습니다. 초대 코드와 아이디를 확인하세요."
-        case "Device revoked": return "이전 장치는 폐기되었습니다. 장치 연결을 지운 뒤 다시 등록하세요."
+        case "Device revoked": return "계정에서 연결을 해제한 기기입니다. 다른 기기를 사용하세요."
         case "Device proof required", "Invalid device proof": return "이 기기의 장치 소유 증명을 확인하지 못했습니다."
         case "Account suspended": return "이 계정은 현재 사용할 수 없습니다."
         default: return raw

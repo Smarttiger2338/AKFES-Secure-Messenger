@@ -19,6 +19,17 @@ if settings.DATABASE_URL.startswith('postgresql+'):
 engine=create_async_engine(settings.DATABASE_URL,**engine_kwargs);AsyncSessionLocal=async_sessionmaker(engine,class_=AsyncSession,expire_on_commit=False)
 class Base(DeclarativeBase):pass
 
+def migrate_device_approval_policy(connection, inspector):
+    if 'arduino_device_approval' in {column['name'] for column in inspector.get_columns('users')}:
+        return
+    connection.execute(text('ALTER TABLE users ADD COLUMN arduino_device_approval BOOLEAN NOT NULL DEFAULT FALSE'))
+    if (settings.REQUIRE_FIRST_DEVICE_ARDUINO and inspector.has_table('devices')
+            and 'arduino_pin_key_wrapped' in {column['name'] for column in inspector.get_columns('devices')}):
+        connection.execute(text("""UPDATE users SET arduino_device_approval=TRUE WHERE EXISTS (
+            SELECT 1 FROM devices WHERE devices.user_id=users.id AND status='approved'
+                AND revoked_at IS NULL AND arduino_pin_key_wrapped IS NOT NULL)"""))
+
+
 async def init_db():
     if not settings.AUTO_CREATE_SCHEMA:return
     from app.models import admin,conversation,device,file,key,message,push,security,social,user  # noqa
@@ -44,6 +55,7 @@ async def init_db():
                 if 'email_verified_at' not in cols:c.execute(text('ALTER TABLE users ADD COLUMN email_verified_at TIMESTAMP WITH TIME ZONE'))
                 if 'phone_e164' not in cols:c.execute(text('ALTER TABLE users ADD COLUMN phone_e164 VARCHAR(20)'))
                 if 'phone_verified_at' not in cols:c.execute(text('ALTER TABLE users ADD COLUMN phone_verified_at TIMESTAMP WITH TIME ZONE'))
+                migrate_device_approval_policy(c, insp)
                 if 'disabled_at' not in cols:c.execute(text('ALTER TABLE users ADD COLUMN disabled_at TIMESTAMP WITH TIME ZONE'))
                 c.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS ix_users_email ON users (email)'))
                 c.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS ix_users_phone_e164 ON users (phone_e164)'))

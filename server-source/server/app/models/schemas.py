@@ -40,6 +40,7 @@ class LoginRequest(StrictRequest):
 class AuthResponse(BaseModel):
     user_id:str; username:str; device_id:str; session_token:str
     trusted_approval_available:bool=False
+    arduino_device_approval:bool=False
     is_new_device:bool=False; requires_approval:bool=False; key_changed:bool=False; bootstrap_required:bool=False; registration_resumed:bool=False; arduino_setup_required:bool=False; approval_code:Optional[str]=None
 
 class UserPublic(BaseModel): user_id:str; username:str; nickname:Optional[str]=None
@@ -51,8 +52,16 @@ class DeviceInfo(BaseModel):
 class DeviceListResponse(BaseModel): devices:List[DeviceInfo]
 class DeviceActionResponse(BaseModel): status:str; device_id:str; message:str
 
-class ConfirmDeviceRequest(StrictRequest):
+class DeviceManagementRequest(StrictRequest):
     password: str = Field(min_length=10, max_length=128, repr=False)
+
+class DeviceApprovalPolicyRequest(DeviceManagementRequest):
+    enabled: bool
+
+class DeviceApprovalPolicyResponse(BaseModel):
+    enabled: bool
+
+class ConfirmDeviceRequest(DeviceManagementRequest):
     approval_code: str = Field(pattern=r'^[A-Fa-f0-9]{8}$', repr=False)
     identity_public_key: str = Field(min_length=40, max_length=64)
     device_public_key: str = Field(min_length=40, max_length=64)
@@ -194,6 +203,12 @@ class UploadPreKeysRequest(StrictRequest):
 
 class ArduinoChallengeRequest(StrictRequest): action:str=Field(...,min_length=3,max_length=64,pattern=r'^[a-z0-9_.-]+$')
 class ArduinoChallengeResponse(BaseModel): challenge_id:str; nonce:str; expires_at:str; action:str; pin_required:bool=False
+class ArduinoEnrollmentStatus(BaseModel):
+    mode: Literal['first', 'configured', 'rebind']
+class ArduinoFirstEnrollmentRequest(StrictRequest):
+    password: str = Field(min_length=10, max_length=128, repr=False)
+    challenge_id: str = Field(min_length=36, max_length=36)
+    device_proof_b64: str = Field(min_length=80, max_length=128, repr=False)
 class ArduinoBootstrapProvisioningRequest(StrictRequest):
     # Optional only for the temporary legacy migration path. New clients enroll
     # the derived key from the physical keypad without sending the PIN.

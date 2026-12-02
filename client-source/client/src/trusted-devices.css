@@ -13,3 +13,6 @@
 .trusted-approval-actions { justify-content: flex-end; }
 .approval-code { display: block; font-size: 1.6rem; letter-spacing: .14em; user-select: all; }
 @media (max-width: 640px) { .trusted-device-dialog { width: 100%; margin: auto auto 0; } }
+.device-login-policy { display: grid; grid-template-columns: 1fr auto; gap: 8px 12px; padding: 12px 0; border-block-end: 1px solid var(--workspace-line); }
+.device-login-policy p, .device-login-policy small { grid-column: 1/-1; margin: 0; color: var(--workspace-muted); }
+.device-login-policy button { justify-self: start; }

@@ -46,7 +46,8 @@ def prepare():
              "passwords": {k: secrets.token_hex(24) for k in ("bootstrap", "api", "auth", "node2")},
              "security": {k: secrets.token_hex(24) for k in ("api", "auth", "node2")},
              "realtime": {k: secrets.token_hex(24) for k in ("api", "auth", "node2")},
-             "invite": secrets.token_hex(20), "secret": secrets.token_hex(32), "containers": {}}
+             "invite": secrets.token_hex(20), "secret": secrets.token_hex(32),
+             "board_master": secrets.token_hex(32), "containers": {}}
     tls = directory / "tls"; tls.mkdir()
     ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "AKFES disposable runtime CA")])
@@ -253,21 +254,24 @@ async def verify(state):
     auth_engine=create_async_engine(environment(state,"auth")["DATABASE_URL"],connect_args={"ssl":tls_context(state,"auth")})
     async with async_sessionmaker(auth_engine,expire_on_commit=False)() as session:
         user=await session.get(User,user_id); device=await session.get(Device,device_id)
-        from app.core.device_approval import activate_pending_device
+        from app.core.device_approval import activate_login_device
+        assert not user.arduino_device_approval
+        user.arduino_device_approval = True
+        await session.flush()
         binding = json.loads((SERVER/"tests/fixtures/ios_resigned_device.json").read_text())
         target = Device(user_id=user_id, device_name="Runtime pending device", status="pending",
                         identity_public_key=binding["identity_public_key"], device_public_key=binding["device_public_key"],
                         device_key_signature=binding["signature_first"])
         session.add(target)
         await session.flush()
-        password_hash = await session.scalar(select(User.password_hash).where(User.id == user_id).with_for_update(read=True))
+        assert await session.scalar(select(User.arduino_device_approval).where(User.id == user_id).with_for_update())
         locked = await session.scalars(select(Device).where(Device.device_id.in_([device_id, target.device_id]))
                                        .order_by(Device.device_id).with_for_update())
         assert len(locked.all()) == 2
-        result = await activate_pending_device(session, target, device, "trusted_device", password_hash)
+        result = await activate_login_device(session, target, expected_version=target.session_version, actor_id=device_id)
         assert result.status == "approved"
         await session.commit()
-        print("PASS auth role can lock both device rows, approve the signed binding and insert its audit event")
+        print("PASS auth role can persist hardware opt-in, lock both device rows, activate the signed binding and audit approval")
         old_version=device.session_version
         await logout(current=(user,device),db=session)
     async with AsyncSessionLocal() as session:
@@ -293,12 +297,12 @@ async def verify(state):
     await auth.close(); await rt.close(); await db.close(); await engine.dispose()
 
 
-async def prepare_admin_browser(state):
+async def prepare_fresh_browser_fixture(state):
     os.environ.update(environment(state))
     db = await connect_when_ready(state)
     try:
         if await db.fetchval("SELECT to_regclass('public.users') IS NOT NULL") and await db.fetchval("SELECT count(*) FROM users"):
-            raise RuntimeError("Use a fresh disposable PostgreSQL fixture for the admin browser check")
+            raise RuntimeError("Use a fresh disposable PostgreSQL fixture for this browser check")
         await apply_runtime_schema(db)
     finally:
         await db.close()
@@ -307,17 +311,18 @@ async def prepare_admin_browser(state):
 
 
 def main():
-    parser=argparse.ArgumentParser(); parser.add_argument("action", choices=["prepare","start","verify","serve","browser","admin-browser","cleanup"])
+    parser=argparse.ArgumentParser(); parser.add_argument("action", choices=["prepare","start","verify","serve","browser","admin-browser","hardware-browser","cleanup"])
     parser.add_argument("state", nargs="?"); parser.add_argument("extra", nargs="*"); args=parser.parse_args()
     if args.action=="prepare": prepare(); return
     state=read_state(args.state)
     if args.action=="start": start(args.state,state)
     elif args.action=="verify": asyncio.run(verify(state))
-    elif args.action in {"browser", "admin-browser"}:
+    elif args.action in {"browser", "admin-browser", "hardware-browser"}:
         import sys
         import urllib.request
         is_admin = args.action == "admin-browser"
-        web_port = 1434 if is_admin else 1420
+        is_hardware = args.action == "hardware-browser"
+        web_port = {"admin-browser": 1434, "hardware-browser": 1435, "browser": 1420}[args.action]
         web_url = f"http://127.0.0.1:{web_port}"
         for port in (18151, 18153, 18152, web_port):
             with socket.socket() as listener:
@@ -327,8 +332,9 @@ def main():
                 except OSError as exc:
                     raise RuntimeError(f"Loopback port {port} is unavailable") from exc
         admin_env = {}
+        if is_admin or is_hardware:
+            asyncio.run(prepare_fresh_browser_fixture(state))
         if is_admin:
-            asyncio.run(prepare_admin_browser(state))
             admin_name = f"e2e-admin-{secrets.token_hex(6)}"
             admin_env = {"AKFES_ADMIN_TEST_USERNAME": admin_name, "AKFES_ADMIN_TEST_INVITE": state["invite"],
                          "AKFES_ADMIN_TEST_MFA_KEY": secrets.token_hex(32)}
@@ -372,7 +378,11 @@ def main():
                     time.sleep(0.25)
             spec = "admin.spec.ts" if is_admin else "messaging.spec.ts"
             test_env = {**env, **{key: value for key, value in admin_env.items() if key != "AKFES_ADMIN_TEST_MFA_KEY"}}
-            subprocess.run([str(node),"node_modules/@playwright/test/cli.js","test",f"tests/e2e/{spec}","--reporter=list"],cwd=client,env=test_env,check=True)
+            flags = []
+            if is_hardware:
+                test_env["AKFES_TEST_SERIAL_BOARD"] = "1"
+                flags = ["--grep", "a registered test board", "--trace", "off"]
+            subprocess.run([str(node),"node_modules/@playwright/test/cli.js","test",f"tests/e2e/{spec}","--reporter=list",*flags],cwd=client,env=test_env,check=True)
             for profile in ("api","auth","realtime"):
                 contents=(Path(state["directory"])/f"{profile}.log").read_text()
                 assert not any(marker in contents for marker in ("Traceback", "local delivery only", "subscriber disconnected")), f"{profile} runtime errors or realtime fallback"
@@ -388,6 +398,8 @@ def main():
         profile = args.extra[0]
         web_port = int(args.extra[1]) if len(args.extra) > 1 else 1420
         os.environ.update(environment(state, profile, web_port))
+        if profile == "auth" and "board_master" in state:
+            os.environ["ARDUINO_MASTER_SECRET"] = state["board_master"]
         admin_name = os.environ.get("AKFES_ADMIN_TEST_USERNAME")
         mfa_key = os.environ.get("AKFES_ADMIN_TEST_MFA_KEY")
         if profile == "api" and admin_name and mfa_key:

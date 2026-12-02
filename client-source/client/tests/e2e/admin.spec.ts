@@ -100,10 +100,10 @@ test("admin login, account and device actions, and audit records on an isolated 
   const userName = `e2e-user-${Date.now().toString(36)}`;
   const memberContext = await browser.newContext({ baseURL: baseUrl.href });
   const adminContext = await browser.newContext({ baseURL: baseUrl.href });
-  const waitingDeviceContext = await browser.newContext({ baseURL: baseUrl.href });
+  const secondDeviceContext = await browser.newContext({ baseURL: baseUrl.href });
   const deniedLoginContext = await browser.newContext({ baseURL: baseUrl.href });
   try {
-    for (const context of [memberContext, adminContext, waitingDeviceContext, deniedLoginContext]) {
+    for (const context of [memberContext, adminContext, secondDeviceContext, deniedLoginContext]) {
       await context.route(/^https?:\/\//, route => new URL(route.request().url()).hostname === "127.0.0.1"
         ? route.continue() : route.abort());
     }
@@ -120,14 +120,14 @@ test("admin login, account and device actions, and audit records on an isolated 
     await memberPage.getByRole("button", { name: "메신저로 돌아가기" }).click();
     await expect(memberPage.getByText("온라인", { exact: true })).toBeVisible();
 
-    const waitingDevicePage = await waitingDeviceContext.newPage();
-    await waitingDevicePage.goto("/");
-    const waitingLogin = await submitLogin(waitingDevicePage, userName);
-    expect(waitingLogin.ok()).toBe(true);
-    const waitingDevice = await waitingLogin.json() as AuthPayload;
-    expect(waitingDevice.requires_approval).toBe(true);
-    expect(waitingDevice.device_id).not.toBe(member.device_id);
-    await expect(waitingDevicePage.getByRole("heading", { name: "웹 장치 승인 대기" })).toBeVisible();
+    const secondDevicePage = await secondDeviceContext.newPage();
+    await secondDevicePage.goto("/");
+    const secondLogin = await submitLogin(secondDevicePage, userName);
+    expect(secondLogin.ok()).toBe(true);
+    const secondDevice = await secondLogin.json() as AuthPayload;
+    expect(secondDevice.requires_approval).toBe(false);
+    expect(secondDevice.device_id).not.toBe(member.device_id);
+    await expect(secondDevicePage.getByText("온라인", {exact: true})).toBeVisible();
 
     const adminPage = await adminContext.newPage();
     let registeredAdmin: AuthPayload;
@@ -142,7 +142,7 @@ test("admin login, account and device actions, and audit records on an isolated 
     }
     const endpoint = (path: string) => new URL(`/api/admin/${path}`, deniedResponse.url()).href;
     const profileEndpoint = new URL("/api/profile/me", deniedResponse.url()).href;
-    const deviceStatusEndpoint = new URL("/api/auth/device-status", waitingLogin.url()).href;
+    const deviceStatusEndpoint = new URL("/api/auth/device-status", secondLogin.url()).href;
     await adminPage.getByRole("button", { name: "메신저로", exact: true }).click();
     await adminPage.getByRole("button", { name: "메뉴", exact: true }).click();
     const logout = waitForPost(adminPage, "/api/auth/logout");
@@ -183,7 +183,7 @@ test("admin login, account and device actions, and audit records on an isolated 
     ]);
     expect(devices).toEqual(expect.arrayContaining([
       expect.objectContaining({ device_id: member.device_id, status: "approved" }),
-      expect.objectContaining({ device_id: waitingDevice.device_id, status: "pending" }),
+      expect.objectContaining({ device_id: secondDevice.device_id, status: "approved" }),
     ]));
     const missingGrant = await adminPage.request.post(endpoint(`users/${member.user_id}/suspension`), {
       headers, data: { suspended: true, reason: "추가 인증 없는 작업은 허용하지 않습니다" },
@@ -221,7 +221,7 @@ test("admin login, account and device actions, and audit records on an isolated 
     await detail.getByRole("button", { name: "계정 정지", exact: true }).click();
     const suspensionReason = "관리 화면 종단 테스트에서 정지 처리";
     const reactivationReason = "관리 화면 종단 테스트에서 재활성화 처리";
-    const revokeReason = "관리 화면 종단 테스트에서 대기 장치 폐기";
+    const revokeReason = "관리 화면 종단 테스트에서 두 번째 장치 폐기";
     const bulkRevokeReason = "관리 화면 종단 테스트에서 나머지 장치 폐기";
     await adminPage.getByLabel("작업 사유", { exact: true }).fill(suspensionReason);
     const code = adminPage.getByLabel("인증 코드", { exact: true });
@@ -272,22 +272,22 @@ test("admin login, account and device actions, and audit records on an isolated 
     expect(renewed).toMatchObject({ user_id: member.user_id, device_id: member.device_id, requires_approval: false });
     await expect(memberPage.getByText("온라인", { exact: true })).toBeVisible();
 
-    await waitingDevicePage.getByRole("button", { name: "승인 후 다시 로그인", exact: true }).click();
-    const renewedWaitingLogin = await submitLogin(waitingDevicePage, userName);
-    expect(renewedWaitingLogin.status()).toBe(200);
-    const renewedWaitingDevice = await renewedWaitingLogin.json() as AuthPayload;
-    expect(renewedWaitingDevice).toMatchObject({ user_id: member.user_id, device_id: waitingDevice.device_id, requires_approval: true });
+    await expect(secondDevicePage.getByLabel("아이디", { exact: true })).toBeVisible();
+    const renewedSecondLogin = await submitLogin(secondDevicePage, userName);
+    expect(renewedSecondLogin.status()).toBe(200);
+    const renewedSecondDevice = await renewedSecondLogin.json() as AuthPayload;
+    expect(renewedSecondDevice).toMatchObject({ user_id: member.user_id, device_id: secondDevice.device_id, requires_approval: false });
 
-    await detail.getByRole("listitem").filter({ hasText: "승인 대기" }).getByRole("button", { name: /폐기/ }).click();
-    await expect(adminPage.getByRole("dialog", { name: "장치 폐기" }).getByText(waitingDevice.device_id, { exact: true })).toBeVisible();
-    expect(await approveAction("장치 폐기", revokeReason, `devices/${waitingDevice.device_id}/revoke`)).toEqual({ revoked_count: 1 });
-    expect((await waitingDevicePage.request.get(deviceStatusEndpoint, { headers: authorization(renewedWaitingDevice) })).status()).toBe(403);
+    await detail.locator(`[data-device-id="${secondDevice.device_id}"]`).getByRole("button", { name: /폐기/ }).click();
+    await expect(adminPage.getByRole("dialog", { name: "장치 폐기" }).getByText(secondDevice.device_id, { exact: true })).toBeVisible();
+    expect(await approveAction("장치 폐기", revokeReason, `devices/${secondDevice.device_id}/revoke`)).toEqual({ revoked_count: 1 });
+    expect((await secondDevicePage.request.get(deviceStatusEndpoint, { headers: authorization(renewedSecondDevice) })).status()).toBe(403);
     expect((await memberPage.request.get(profileEndpoint, { headers: authorization(renewed) })).status()).toBe(200);
 
     const separateDevices = await adminPage.request.get(endpoint(`users/${member.user_id}/devices`), { headers });
     expect(await separateDevices.json()).toMatchObject({ devices: expect.arrayContaining([
       expect.objectContaining({ device_id: member.device_id, status: "approved" }),
-      expect.objectContaining({ device_id: waitingDevice.device_id, status: "revoked" }),
+      expect.objectContaining({ device_id: secondDevice.device_id, status: "revoked" }),
     ]) });
 
     await detail.getByRole("button", { name: "모든 장치 폐기", exact: true }).click();
@@ -308,7 +308,7 @@ test("admin login, account and device actions, and audit records on an isolated 
     for (const entry of [
       { reason: suspensionReason, action: "admin.user_suspend", targetDevice: null },
       { reason: reactivationReason, action: "admin.user_reactivate", targetDevice: null },
-      { reason: revokeReason, action: "admin.user_revoke_device", targetDevice: waitingDevice.device_id },
+      { reason: revokeReason, action: "admin.user_revoke_device", targetDevice: secondDevice.device_id },
       { reason: bulkRevokeReason, action: "admin.user_revoke_devices", targetDevice: null },
     ]) {
       const query = new URLSearchParams({ q: entry.reason, result: "allowed" });
@@ -342,7 +342,7 @@ test("admin login, account and device actions, and audit records on an isolated 
       writeFileSync(join(restartDir, "admin-before-restart.json"), JSON.stringify(snapshot), { mode: 0o600, flag: "wx" });
     }
   } finally {
-    await Promise.all([memberContext.close(), adminContext.close(), waitingDeviceContext.close(), deniedLoginContext.close()]);
+    await Promise.all([memberContext.close(), adminContext.close(), secondDeviceContext.close(), deniedLoginContext.close()]);
   }
 });
 

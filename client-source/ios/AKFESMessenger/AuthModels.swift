@@ -9,18 +9,20 @@ struct AuthSession: Codable, Equatable {
     let requiresApproval: Bool
     let bootstrapRequired: Bool
     let arduinoSetupRequired: Bool
+    let arduinoDeviceApproval: Bool?
     let approvalCode: String?
 
     init(userID: String, username: String, deviceID: String, token: String, requiresApproval: Bool,
-         bootstrapRequired: Bool, arduinoSetupRequired: Bool, approvalCode: String?) {
+         bootstrapRequired: Bool, arduinoSetupRequired: Bool, approvalCode: String?, arduinoDeviceApproval: Bool? = nil) {
         self.userID = userID; self.username = username; self.deviceID = deviceID
         self.storedToken = token; self.requiresApproval = requiresApproval
         self.bootstrapRequired = bootstrapRequired; self.arduinoSetupRequired = arduinoSetupRequired
+        self.arduinoDeviceApproval = arduinoDeviceApproval
         self.approvalCode = approvalCode
     }
 
     enum CodingKeys: String, CodingKey {
-        case userID, username, deviceID, requiresApproval, bootstrapRequired, arduinoSetupRequired, approvalCode
+        case userID, username, deviceID, requiresApproval, bootstrapRequired, arduinoSetupRequired, approvalCode, arduinoDeviceApproval
         case storedToken = "token"
     }
 
@@ -77,6 +79,7 @@ struct AuthResponse: Decodable {
     let bootstrapRequired: Bool
     let registrationResumed: Bool
     let arduinoSetupRequired: Bool
+    let arduinoDeviceApproval: Bool?
     let approvalCode: String?
 
     enum CodingKeys: String, CodingKey {
@@ -90,6 +93,7 @@ struct AuthResponse: Decodable {
         case bootstrapRequired = "bootstrap_required"
         case registrationResumed = "registration_resumed"
         case arduinoSetupRequired = "arduino_setup_required"
+        case arduinoDeviceApproval = "arduino_device_approval"
         case approvalCode = "approval_code"
     }
 
@@ -102,7 +106,8 @@ struct AuthResponse: Decodable {
             requiresApproval: requiresApproval,
             bootstrapRequired: bootstrapRequired,
             arduinoSetupRequired: arduinoSetupRequired,
-            approvalCode: approvalCode
+            approvalCode: approvalCode,
+            arduinoDeviceApproval: arduinoDeviceApproval
         )
     }
 }
@@ -119,6 +124,17 @@ struct DeviceChallenge: Decodable {
 
 struct APIErrorEnvelope: Decodable {
     let detail: String?
+}
+
+struct AccountDevice: Decodable, Identifiable {
+    let id: String
+    let name: String?
+    let status: String
+    let isCurrent: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id = "device_id", name = "device_name", status, isCurrent = "is_current"
+    }
 }
 
 enum AuthMode: String, CaseIterable, Identifiable {

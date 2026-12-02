@@ -22,6 +22,7 @@ SERVER = ROOT / "server-source/server"
 SMOKE_TESTS = (
     ("registration.spec.ts", "registration checks fields"),
     ("messaging.spec.ts", "verified own devices"),
+    ("messaging.spec.ts", "optional Arduino login checks"),
     ("messaging.spec.ts", "accepted friends open a peer profile"),
     ("messaging.spec.ts", "server rail keeps channels"),
 )

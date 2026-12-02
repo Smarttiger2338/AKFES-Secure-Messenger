@@ -68,7 +68,8 @@ server {
     location ~ "^/api/profile/(me|[a-zA-Z0-9-]{36}/(avatar|card))$" { proxy_pass http://$friend_upstream; }
     location = /api/profile/me/contact-sharing { proxy_pass http://$friend_upstream; }
     location = /api/devices { proxy_pass http://$friend_upstream; }
-    location ~ "^/api/auth/devices/[a-fA-F0-9-]{36}/confirm$" { proxy_pass http://$friend_upstream; }
+    location ~ "^/api/auth/devices/[a-fA-F0-9-]{36}/revoke$" { proxy_pass http://$friend_upstream; }
+    location = /api/auth/devices/revoke-all-except-current { proxy_pass http://$friend_upstream; }
     location = /api/security/audit { proxy_pass http://$friend_upstream; }
     location / { return 404; }
 }

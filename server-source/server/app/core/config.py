@@ -58,7 +58,7 @@ class Settings(BaseSettings):
 
     ARDUINO_MASTER_SECRET: str = 'CHANGE-ME-ARDUINO-MASTER-SECRET'
     ARDUINO_VERIFIER_ENABLED: bool = True
-    ARDUINO_ACTIONS: List[str] = ['device.bootstrap','device.approve','device.revoke','device.revoke_all','arduino.connect','arduino.pin_setup','secret.gate_register']
+    ARDUINO_ACTIONS: List[str] = ['device.approve','device.approval_policy','device.login','arduino.connect','arduino.pin_setup','secret.gate_register']
 
     RATE_LIMIT_LOGIN: int = 8
     RATE_LIMIT_REGISTER: int = 4
@@ -78,6 +78,7 @@ class Settings(BaseSettings):
     RATE_LIMIT_WINDOW_SECONDS: int = 60
     RATE_LIMIT_FAIL_CLOSED: bool = False
 
+    # Used once when migrating enrolled accounts from the previous server policy.
     REQUIRE_FIRST_DEVICE_ARDUINO: bool = False
     REQUIRE_DEVICE_POP: bool = False
     REGISTRATION_INVITE_SHA256: str = ''

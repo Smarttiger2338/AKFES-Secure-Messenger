@@ -32,6 +32,8 @@ struct ConversationHomeView: View {
     @State private var lastChannel: [String: String] = [:]
     @State private var showingNewConversation = false
     @State private var showingProfile = false
+    @State private var showingDevices = false
+    @State private var showingArduinoGuide = false
     @State private var showingSocial = false
     @State private var compactPath: [String] = []
     @State private var workspace = InboxWorkspace.home
@@ -179,6 +181,8 @@ struct ConversationHomeView: View {
                     Menu {
                         Text("@\(store.session.username)")
                         Button("프로필 및 개인정보") { showingProfile = true }
+                        Button("기기 관리") { showingDevices = true }
+                        Button("Arduino 비밀채팅 안내") { showingArduinoGuide = true }
                         Button("로그아웃", role: .destructive, action: performLogout)
                     } label: {
                         Image(systemName: "person.crop.circle")
@@ -190,6 +194,8 @@ struct ConversationHomeView: View {
         }
         .sheet(isPresented: $showingNewConversation) { newConversationSheet }
         .sheet(isPresented: $showingProfile) { ProfileSettingsView(session: store.session) }
+        .sheet(isPresented: $showingDevices) { AccountDevicesView(session: store.session) }
+        .sheet(isPresented: $showingArduinoGuide) { ArduinoSetupGuide() }
         .sheet(isPresented: $showingSocial) {
             FriendsAndGroupsView(store: social, communities: communities, initialTab: socialStart, initialServerID: managedServerID, onChanged: {
                 Task { await store.refreshConversations() }

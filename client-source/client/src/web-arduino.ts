@@ -12,6 +12,8 @@ function serialApi(){
 // consume Chrome/Edge's transient user activation and make the picker fail.
 export async function selectWebArduinoPort(){selectedPort=await serialApi().requestPort()}
 
+export async function ensureWebArduinoPort(){if(!selectedPort)await selectWebArduinoPort()}
+
 // Chrome/Edge Web Serial bridge. The browser asks the user to select the USB
 // device and never stores a serial-port identifier.
 export async function webArduinoChallenge(nonce:string,keypad:boolean){

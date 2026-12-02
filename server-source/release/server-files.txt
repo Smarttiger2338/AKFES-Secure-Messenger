@@ -1,7 +1,5 @@
 ADMIN_AND_PROFILE_KO.md
 README_KO.md
-VALIDATION_REPORT_KO.md
-WEB_CLIENT_KO.md
 deploy/components/postgres/01-init-roles.sh
 deploy/components/postgres/apply-runtime-grants.sql
 deploy/components/postgres/pg_hba.conf
@@ -87,6 +85,7 @@ server/migrations/008_conversation_state_policy.sql
 server/migrations/009_social_groups_servers.sql
 server/migrations/010_profile_identity.sql
 server/migrations/011_user_privacy_controls.sql
+server/migrations/012_arduino_device_approval.sql
 server/requirements.lock
 server/requirements.txt
 web/brand/akfes-app-icon.svg
