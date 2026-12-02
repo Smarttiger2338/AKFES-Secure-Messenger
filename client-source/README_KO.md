@@ -8,13 +8,17 @@
 | Windows·Mac·Android 앱과 운영체제 연동 | [client/src-tauri](client/src-tauri/) |
 | iPhone·iPad 앱과 Xcode 설정 | [ios](ios/README.md) |
 | Rust 암호화 라이브러리와 상호운용 규약 | [akfes-core](akfes-core/) · [E2EE v4](PROTOCOL_E2EE_V4.md) |
-| Arduino 비밀 기능 | [arduino](arduino/) |
+| Arduino 비밀 기능과 암호화된 펌웨어 원본 | [Arduino 원본 관리](arduino/) |
 
 ## 로컬 실행과 운영 빌드
 
 로컬 서버를 시작하고 웹으로 접속하는 방법은 [로컬 실행 안내](../LOCAL_TEST_GUIDE_KO.md)에 있습니다. 로컬 네이티브 앱은 저장소 루트의 [Mac 빌드](../BUILD_MACOS_APP.sh), [Windows 빌드](../BUILD_WINDOWS_APP.ps1), [Android 빌드](../BUILD_ANDROID_APP.sh) 또는 [iOS Xcode 프로젝트](ios/README.md)를 사용합니다.
 
 Windows의 [Vultr 운영 빌드 스크립트](scripts/build-vultr-production-client.ps1)는 API와 인증을 `https://api.akfes.pe.kr`, 실시간 연결을 `wss://api.akfes.pe.kr`로 설정합니다. `-WebOnly`를 지정하면 `client/dist/`에 정적 웹 파일을 만듭니다. 전체 빌드는 Windows 실행 파일과 설치 프로그램을 만들고, 고정 버전 Arduino CLI와 AVR 코어를 설치 프로그램에 포함합니다.
+
+### Windows에서 새 Arduino 설정하기
+
+이미 설정한 Arduino로 인증하거나 일반 메시지를 주고받을 때는 펌웨어 원본이 필요하지 않습니다. 새 보드 등록과 키패드 재설정에는 소유자가 복호화한 원본을 사용합니다. [암호화본과 복원 안내](arduino/)에 따라 개인 설정 PC에서 원본을 준비하세요. Windows PowerShell에서 `$env:AKFES_ARDUINO_FIRMWARE_DIR`에 `AKFES_Device_Authenticator.ino`와 `akfes_sha256.h`가 함께 있는 폴더의 절대 경로를 지정하고, 같은 창에서 앱을 실행하세요. Windows 앱은 설정할 때만 이 두 파일을 읽습니다.
 
 첫 장치부터 Arduino 승인을 요구하도록 설정한 서버에서는 원래 등록 장치에서 최초 키패드를 설정합니다. Windows 앱은 장치별 키로 선택한 Arduino 펌웨어를 생성·업로드한 뒤 서버의 확인 요청에 응답합니다.
 

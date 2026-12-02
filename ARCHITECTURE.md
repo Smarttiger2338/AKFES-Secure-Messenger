@@ -88,9 +88,10 @@ reconnect. WebSocket cannot write messages.
 
 ### Secret content
 
-Secret-message wrapping is a client capability layered above E2EE. Windows can
-provision firmware and keypad settings; supported browsers can use an already
-configured Arduino through Web Serial. The server receives neither the PIN nor
+Secret-message wrapping is a client capability layered above E2EE. To provision
+a board or configure its keypad, the Windows operator supplies a local copy of
+the private firmware at runtime. Supported browsers can use a configured Arduino
+through Web Serial. The server receives neither the PIN nor
 plaintext media.
 
 ## Code ownership boundaries

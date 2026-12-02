@@ -1705,10 +1705,45 @@ fn valid_device_id(value: &str) -> bool {
         })
 }
 
-const ARDUINO_SKETCH_TEMPLATE: &str =
-    include_str!("../../../arduino/AKFES_Device_Authenticator/AKFES_Device_Authenticator.ino");
-const ARDUINO_SHA256_HEADER: &str =
-    include_str!("../../../arduino/AKFES_Device_Authenticator/akfes_sha256.h");
+const ARDUINO_SECRET_PLACEHOLDER: &str = "AKFES_DEVICE_SECRET_HEX_PLACEHOLDER";
+
+struct ArduinoFirmware {
+    sketch: String,
+    sha256_header: String,
+}
+
+impl ArduinoFirmware {
+    fn from_directory(directory: &Path) -> Result<Self, String> {
+        if !directory.is_absolute() {
+            return Err("Arduino 펌웨어 폴더의 절대 경로를 지정하세요.".into());
+        }
+        let sketch = fs::read_to_string(directory.join("AKFES_Device_Authenticator.ino"))
+            .map_err(|_| "지정한 폴더에서 Arduino 펌웨어 원본을 읽을 수 없습니다.")?;
+        if sketch.matches(ARDUINO_SECRET_PLACEHOLDER).count() != 1 {
+            return Err("장치 키를 넣기 전의 Arduino 펌웨어 원본을 지정하세요.".into());
+        }
+        let sha256_header = fs::read_to_string(directory.join("akfes_sha256.h"))
+            .map_err(|_| "Arduino 펌웨어 폴더에서 akfes_sha256.h를 읽을 수 없습니다.")?;
+        if sha256_header.trim().is_empty() {
+            return Err("Arduino 펌웨어의 akfes_sha256.h가 비어 있습니다.".into());
+        }
+        Ok(Self { sketch, sha256_header })
+    }
+
+    fn configured() -> Result<Self, String> {
+        if !cfg!(windows) {
+            return Err("펌웨어 설정은 Windows 앱에서 지원합니다.".into());
+        }
+        let path = std::env::var_os("AKFES_ARDUINO_FIRMWARE_DIR")
+            .ok_or("Windows에서 AKFES_ARDUINO_FIRMWARE_DIR에 개인 펌웨어 폴더를 지정한 뒤 앱을 다시 여세요.")?;
+        Self::from_directory(Path::new(&path))
+    }
+}
+
+#[tauri::command]
+fn arduino_firmware_available() -> bool {
+    ArduinoFirmware::configured().is_ok()
+}
 
 fn copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
     fs::create_dir_all(destination)
@@ -1849,6 +1884,7 @@ fn provision_local_arduino_impl(
     mut device_secret: String,
     keypad_config: ArduinoKeypadConfig,
 ) -> Result<ArduinoProvisionResult, String> {
+    let firmware = ArduinoFirmware::configured()?;
     let device_id = device_id.trim().to_ascii_lowercase();
     let port = port.trim().to_string();
     if !valid_device_id(&device_id) {
@@ -1879,11 +1915,6 @@ fn provision_local_arduino_impl(
         return Err("The server returned an invalid Arduino device key.".into());
     }
 
-    const PLACEHOLDER: &str = "AKFES_DEVICE_SECRET_HEX_PLACEHOLDER";
-    if ARDUINO_SKETCH_TEMPLATE.matches(PLACEHOLDER).count() != 1 {
-        device_secret.zeroize();
-        return Err("The bundled Arduino firmware template is invalid.".into());
-    }
     let local_app_data = std::env::var_os("LOCALAPPDATA")
         .ok_or_else(|| "LOCALAPPDATA is unavailable.".to_string())?;
     let sketch_dir = PathBuf::from(local_app_data)
@@ -1893,7 +1924,7 @@ fn provision_local_arduino_impl(
     fs::create_dir_all(&sketch_dir)
         .map_err(|e| format!("Could not create the Arduino sketch folder: {e}"))?;
     let mut sketch = apply_keypad_config(
-        ARDUINO_SKETCH_TEMPLATE.replace(PLACEHOLDER, &device_secret),
+        firmware.sketch.replace(ARDUINO_SECRET_PLACEHOLDER, &device_secret),
         &keypad_config,
     );
     let sketch_write = fs::write(sketch_dir.join("AKFES_Device_Authenticator.ino"), &sketch);
@@ -1902,7 +1933,7 @@ fn provision_local_arduino_impl(
         device_secret.zeroize();
         return Err(format!("Could not write the provisioned Arduino sketch: {error}"));
     }
-    fs::write(sketch_dir.join("akfes_sha256.h"), ARDUINO_SHA256_HEADER)
+    fs::write(sketch_dir.join("akfes_sha256.h"), firmware.sha256_header)
         .map_err(|e| format!("Could not write the Arduino SHA-256 header: {e}"))?;
 
     let (cli, config) = find_arduino_cli(app)?;
@@ -2361,15 +2392,25 @@ mod arduino_response_tests {
         assert!(response.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
 
-    #[cfg(feature = "local-test-provisioning")]
     #[test]
-    fn embedded_firmware_is_an_unprovisioned_template() {
-        assert_eq!(
-            super::ARDUINO_SKETCH_TEMPLATE
-                .matches("AKFES_DEVICE_SECRET_HEX_PLACEHOLDER")
-                .count(),
-            1
-        );
+    fn provisioning_requires_an_explicit_unprovisioned_firmware_directory() {
+        use super::{ArduinoFirmware, ARDUINO_SECRET_PLACEHOLDER};
+        use std::{fs, path::Path};
+
+        assert!(ArduinoFirmware::from_directory(Path::new(".")).is_err());
+        let folder = std::env::temp_dir().join(format!("akfes-firmware-test-{}", rand::random::<u64>()));
+        fs::create_dir(&folder).unwrap();
+        assert!(ArduinoFirmware::from_directory(&folder).is_err());
+        let sketch = folder.join("AKFES_Device_Authenticator.ino");
+        fs::write(&sketch, ARDUINO_SECRET_PLACEHOLDER).unwrap();
+        assert!(ArduinoFirmware::from_directory(&folder).is_err());
+        fs::write(folder.join("akfes_sha256.h"), "// Test header").unwrap();
+        assert!(ArduinoFirmware::from_directory(&folder).is_ok());
+        for invalid in ["already provisioned".into(), ARDUINO_SECRET_PLACEHOLDER.repeat(2)] {
+            fs::write(&sketch, invalid).unwrap();
+            assert!(ArduinoFirmware::from_directory(&folder).is_err());
+        }
+        fs::remove_dir_all(folder).unwrap();
     }
 }
 
@@ -2439,6 +2480,8 @@ pub fn run() {
             verify_call_signal,
             #[cfg(not(target_os = "android"))]
             list_arduino_ports,
+            #[cfg(not(target_os = "android"))]
+            arduino_firmware_available,
             #[cfg(not(target_os = "android"))]
             provision_local_arduino,
             #[cfg(not(target_os = "android"))]

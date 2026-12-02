@@ -28,6 +28,7 @@
     "allow-sign-call-signal",
     "allow-verify-call-signal",
     "allow-list-arduino-ports",
+    "allow-arduino-firmware-available",
     "allow-provision-local-arduino",
     "allow-upgrade-local-arduino-keypad",
     "allow-arduino-enroll-pin",

@@ -12,7 +12,7 @@ canonical implementation in this repository.
 | --- | --- |
 | Web, macOS, Windows and Android | [Shared React interface and Tauri apps](client-source/client/) · [Client build guide](client-source/README_KO.md) |
 | iPhone and iPad | [SwiftUI client and Xcode setup](client-source/ios/README.md) |
-| Native encryption and optional hardware | [Rust core](client-source/akfes-core/) · [Arduino firmware](client-source/arduino/) |
+| Native encryption and optional hardware | [Rust core](client-source/akfes-core/) · [Encrypted Arduino firmware source](client-source/arduino/) |
 | Messaging server | [FastAPI service and tests](server-source/server/) · [Server guide](server-source/README_KO.md) |
 | Deployment | [Local and hosted configurations](server-source/deploy/) · [Local setup guide](LOCAL_TEST_GUIDE_KO.md) |
 

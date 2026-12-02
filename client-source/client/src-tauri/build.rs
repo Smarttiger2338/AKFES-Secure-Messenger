@@ -21,6 +21,7 @@ const COMMANDS: &[&str] = &[
     "start_local_backend",
     "save_android_document",
     "list_arduino_ports",
+    "arduino_firmware_available",
     "provision_local_arduino",
     "upgrade_local_arduino_keypad",
     "arduino_challenge",

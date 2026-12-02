@@ -50,6 +50,7 @@ export interface ArduinoPortInfo{port:string;label:string;board:string|null;supp
 export interface ArduinoProvisionResult{port:string;board:string;sketchPath:string;firmwareVerified:boolean}
 export interface ArduinoKeypadConfig{columns:3|4;rowPins:number[];columnPins:number[];keymap:string;clearKey:string;confirmKey:string}
 export async function listArduinoPorts(){if(!isTauri())return[];return invoke<ArduinoPortInfo[]>("list_arduino_ports")}
+export async function arduinoFirmwareAvailable(){return isTauri() && invoke<boolean>("arduino_firmware_available")}
 export async function provisionLocalArduino(username:string,deviceId:string,port:string,deviceSecretHex:string,keypadConfig:ArduinoKeypadConfig){if(!isTauri())throw new Error("펌웨어 관리는 Windows 앱에서만 지원합니다.");return invoke<ArduinoProvisionResult>("provision_local_arduino",{profile:profile(username),deviceId,port,deviceSecretHex,keypadConfig})}
 export async function upgradeLocalArduinoKeypad(username:string,deviceId:string,port:string,keypadConfig:ArduinoKeypadConfig){if(!isTauri())throw new Error("펌웨어 관리는 Windows 앱에서만 지원합니다.");return invoke<ArduinoProvisionResult>("upgrade_local_arduino_keypad",{profile:profile(username),deviceId,port,keypadConfig})}
 export async function signDeviceProof(username:string,challengeId:string,nonce:string,deviceId:string){return isTauri()?invoke<string>("sign_device_proof",{profile:profile(username),accountUsername:username,challengeId,nonce,deviceId}):webSignDeviceProof(profile(username),username,challengeId,nonce,deviceId)}

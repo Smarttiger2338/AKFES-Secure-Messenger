@@ -1,9 +1,13 @@
+import gzip
+import io
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -74,6 +78,66 @@ class PublishCheckTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("SQLite database", result.stderr)
         self.assertIn("private key", result.stderr)
+
+    def test_firmware_envelope_required_in_working_files_and_index(self):
+        path = self.repo / "client-source/arduino/firmware-source.tar.gz.age"
+        path.parent.mkdir(parents=True)
+        flag = "--require-firmware-archive"
+        self.assertIn("archive missing", self.run_check(flag).stderr)
+        path.write_bytes(b"age-encryption.org/v1\nnot an age envelope")
+        self.git("add", "-f", str(path))
+        self.assertIn("invalid age", self.run_check(flag).stderr)
+        field = b"A" * 43
+        path.write_bytes(b"age-encryption.org/v1\n-> X25519 " + field + b"\n" + field
+                         + b"\n--- " + field + b"\n" + bytes(32))
+        self.assertEqual(self.run_check(flag).returncode, 0)
+        self.assertIn("index:", self.run_check(flag, "--staged").stderr)
+        self.git("add", str(path))
+        self.assertEqual(self.run_check(flag, "--staged").returncode, 0)
+
+    def test_firmware_source_and_recovery_key_under_other_names(self):
+        names = {"copy.txt": "#define AKFES_" + "SHA256_H\n",
+                 "key-copy.txt": "AGE-SECRET-" + "KEY-1" + "Q" * 58,
+                 "example.ino": "void setup() {}\n"}
+        for name, body in names.items():
+            (self.repo / name).write_text(body)
+            self.git("add", "-f", name)
+        result = self.run_check("--staged")
+        for name in names:
+            self.assertIn(name, result.stderr)
+        self.assertIn("age secret identity", result.stderr)
+        self.assertNotIn(names["key-copy.txt"], result.stderr + result.stdout)
+
+    def test_renamed_archives_are_checked_inside_without_extraction(self):
+        source = b"#define AKFES_" + b"TEST_ARDUINO_H\n"
+        with zipfile.ZipFile(self.repo / "renamed.bundle", "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("old-source.txt", source)
+        tarball = io.BytesIO()
+        with tarfile.open(fileobj=tarball, mode="w") as archive:
+            entry = tarfile.TarInfo("copy.txt")
+            entry.size = len(source)
+            archive.addfile(entry, io.BytesIO(source))
+        (self.repo / "update.bin").write_bytes(gzip.compress(tarball.getvalue()))
+        with zipfile.ZipFile(self.repo / "dependency.jar", "w") as archive:
+            archive.writestr("license.txt", "ordinary source dependency")
+        result = self.run_check()
+        self.assertIn("renamed.bundle", result.stderr)
+        self.assertIn("update.bin", result.stderr)
+        self.assertIn("Arduino source inside archive", result.stderr)
+        self.assertNotIn("dependency.jar", result.stderr)
+
+    def test_intermediate_firmware_leak_survives_removal_from_latest_tree(self):
+        path = self.repo / "client-source/arduino/accidental.txt"
+        path.parent.mkdir(parents=True)
+        path.write_text("original sketch material")
+        self.git("add", "-f", str(path))
+        self.git("commit", "-qm", "accidental copy")
+        self.git("rm", "-q", str(path))
+        self.git("commit", "-qm", "remove copy")
+        self.assertEqual(self.run_check().returncode, 0)
+        result = self.run_check("--history")
+        self.assertIn("history (2 commits)", result.stderr)
+        self.assertIn("private Arduino source directory", result.stderr)
 
 
 if __name__ == "__main__":

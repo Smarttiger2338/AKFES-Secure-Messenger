@@ -37,7 +37,7 @@ import {
   ensureIdentity, ensureE2eeBundle, bindServerDevice, peerIdentityStatus, verifyPeerIdentity,
   hasRatchetSession, retireOutboundRatchetSession, encryptTextWithRatchet, decryptTextWithRatchet, decryptOwnSentRatchet,
   consumeLocalOneTimePrekey, encryptFileBytes, decryptFileBytes, bytesToBase64,
-  arduinoChallenge, arduinoEnrollPin, listArduinoPorts, provisionLocalArduino, upgradeLocalArduinoKeypad, signDeviceProof, signSecretGate, verifySecretGate,
+  arduinoChallenge, arduinoEnrollPin, arduinoFirmwareAvailable, listArduinoPorts, provisionLocalArduino, upgradeLocalArduinoKeypad, signDeviceProof, signSecretGate, verifySecretGate,
   isTauriRuntime, lockCryptoProfile, unlockCryptoProfile, clearServerDeviceBinding,
 } from "./crypto";
 import type { ArduinoKeypadConfig, ArduinoPortInfo } from "./crypto";
@@ -165,6 +165,7 @@ type DeliveryAttempt = {
   attachmentId: symbol | null;
   secret: boolean;
 };
+const FIRMWARE_SETUP_NOTICE = "새 Arduino를 설정하거나 키패드를 변경하려면 Windows에서 개인 펌웨어 폴더를 지정해야 합니다.";
 const MAX_PENDING_DELIVERIES = 8;
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 type DraftFile = { id: symbol; file: File; secret: boolean };
@@ -320,6 +321,7 @@ function App(){
   const [approvalCode,setApprovalCode]=useState("");
   const [trustedApproval, setTrustedApproval] = useState(false);
   const [showArduino,setShowArduino]=useState(false);
+  const [firmwareAvailable, setFirmwareAvailable] = useState<boolean | null>(null);
   const [showPeerSecurity,setShowPeerSecurity]=useState(false);
   const [securityViewMode,setSecurityViewMode]=useState<"general"|"security">(()=>localStorage.getItem("akfes.protection.view")==="security"?"security":"general");
   const chooseSecurityView=(mode:"general"|"security")=>{setSecurityViewMode(mode);localStorage.setItem("akfes.protection.view",mode)};
@@ -450,6 +452,15 @@ function App(){
   });
 
   const refreshArduinoPorts=useCallback(async()=>{setArduinoDetecting(true);try{const found=await listArduinoPorts();const supported=found.filter(item=>item.supported);setArduinoPorts(found);setArduinoPort(current=>supported.some(item=>item.port===current)?current:(supported.length===1?supported[0].port:""));if(found.length===0)setArduinoStatus("연결된 Arduino를 찾지 못했습니다.");else if(supported.length===0)setArduinoStatus("자동 업로드를 지원하는 Arduino를 찾지 못했습니다.");else if(supported.length===1)setArduinoStatus(`${supported[0].label} 자동 선택`);else setArduinoStatus("지원되는 Arduino가 여러 대입니다. 다른 Arduino를 분리한 뒤 다시 찾으세요.")}catch(e){setArduinoStatus(`Arduino 검색 실패: ${String(e)}`)}finally{setArduinoDetecting(false)}},[]);
+  useEffect(() => {
+    if (!desktop || !(showArduino || (approvalRequired && bootstrapRequired))) return;
+    let active = true;
+    arduinoFirmwareAvailable().then(
+      available => { if (active) setFirmwareAvailable(available); },
+      () => { if (active) setFirmwareAvailable(false); },
+    );
+    return () => { active = false; };
+  }, [desktop, showArduino, approvalRequired, bootstrapRequired]);
   useEffect(()=>{if(desktop && approvalRequired && bootstrapRequired)void refreshArduinoPorts()},[desktop,approvalRequired,bootstrapRequired,refreshArduinoPorts]);
   useEffect(()=>{if(!secretAccessUntil)return;const remaining=Math.max(0,secretAccessUntil-Date.now());const timer=window.setTimeout(()=>{setSecretAccessUntil(0);setSecretGatePrivate("");setMessages(current=>current.map(m=>m.message_type==="secret_text"||m.message_type==="secret_file"?{...m,plaintext:"비밀 내용 · Arduino PIN 승인 후 열기",secretLocked:true,fileEnvelope:undefined}:m));setSecretPreview(p=>{if(p)URL.revokeObjectURL(p.url);return null});setNotice("비밀 내용 열람 시간이 만료되었습니다.")},remaining);return()=>clearTimeout(timer)},[secretAccessUntil]);
   useEffect(()=>{
@@ -1020,9 +1031,12 @@ function App(){
   async function unlockSecret(){if(!session)throw new Error("먼저 로그인하세요.");if(arduinoSetupRequired)throw new Error(desktop?"먼저 상단 Arduino 메뉴에서 비밀 기능용 키패드 PIN을 설정하세요.":"이 Arduino는 아직 설정되지 않았습니다. Windows 앱에서 키패드 PIN을 먼저 설정하세요.");const response=await secretGateResponse();const profile=`${apiBase()}|${session.username.trim().toLowerCase()}`;const mine=(await getUserKeys(session.userId,session)).find(x=>x.device_id===session.deviceId);if(mine?.secret_gate_public_key&&!hasSecretGate(profile,session.deviceId))throw new Error("서버에는 이 장치의 비밀 게이트가 있지만 로컬 복구 키가 없습니다. 기존 비밀 대화를 보존하려면 이전 브라우저/PC에서 열거나 백업을 복구하세요.");const publicKey=await ensureSecretGate(profile,session.deviceId,response);if(mine?.secret_gate_public_key&&mine.secret_gate_public_key!==publicKey)throw new Error("이 장치의 비밀키가 현재 Arduino PIN과 일치하지 않습니다. 장치를 폐기한 뒤 다시 등록하세요.");if(!mine?.secret_gate_public_key){const grant=await authArduino("secret.gate_register");await registerSecretGate(publicKey,await signSecretGate(session.username,session.deviceId,publicKey),grant,session)}setSecretGatePublic(publicKey);setSecretGatePrivate(await openSecretGate(profile,session.deviceId,response));setSecretAccessUntil(Date.now()+5*60*1000);setNotice("비밀 내용 열람이 5분 동안 허용됩니다.");setSyncVersion(v=>v+1);return publicKey}
   async function resolveArduinoPort(){const found=await listArduinoPorts();const supported=found.filter(item=>item.supported);setArduinoPorts(found);const selectedPort=arduinoPort.trim();if(selectedPort&&supported.some(item=>item.port===selectedPort))return selectedPort;if(supported.length===1){setArduinoPort(supported[0].port);return supported[0].port}setArduinoPort("");if(supported.length===0)throw new Error("지원되는 Arduino를 USB로 연결한 뒤 다시 찾기를 누르세요.");throw new Error("지원되는 Arduino가 여러 대입니다. 사용할 기기 하나만 USB에 연결한 뒤 다시 찾으세요.")}
   async function finishPhysicalPinSetup(selectedPort:string,setupId:string){setArduinoStatus(`키패드에서 새 PIN 입력 후 ${keypadConfirmKey}, 같은 PIN을 다시 입력 후 ${keypadConfirmKey} 키를 누르세요.`);setNotice("PIN은 앱이 아니라 Arduino 키패드에서 두 번 입력합니다.");let pinKey=await arduinoEnrollPin(selectedPort);try{if(!session)throw new Error("로그인 세션이 없습니다.");await commitArduinoPinProvisioning(session,setupId,pinKey)}finally{pinKey=""}}
-  async function installBootstrapFirmware(selectedPort:string){if(!session)throw new Error("먼저 로그인하세요.");setNotice(`키패드 펌웨어 설정 중 · 장치 ID ${session.deviceId}`);const bootstrap=await getArduinoBootstrapProvisioning(session);if(bootstrap.device_id!==session.deviceId||!bootstrap.setup_id)throw new Error("서버에서 키패드 PIN 설정 단계를 만들지 못했습니다.");const provisioned=await provisionLocalArduino(session.username,session.deviceId,selectedPort,bootstrap.device_secret_hex,currentKeypadConfig());bootstrap.device_secret_hex="";if(!provisioned.firmwareVerified)throw new Error("업로드한 펌웨어를 검증하지 못했습니다.");await finishPhysicalPinSetup(selectedPort,bootstrap.setup_id);setArduinoStatus(`${provisioned.board} · ${provisioned.port} 키패드 PIN 설정 완료`);return provisioned}
+  async function requireArduinoFirmware() {
+    if (!await arduinoFirmwareAvailable()) throw new Error(FIRMWARE_SETUP_NOTICE);
+  }
+  async function installBootstrapFirmware(selectedPort:string){if(!session)throw new Error("먼저 로그인하세요.");await requireArduinoFirmware();setNotice(`키패드 펌웨어 설정 중 · 장치 ID ${session.deviceId}`);const bootstrap=await getArduinoBootstrapProvisioning(session);if(bootstrap.device_id!==session.deviceId||!bootstrap.setup_id)throw new Error("서버에서 키패드 PIN 설정 단계를 만들지 못했습니다.");const provisioned=await provisionLocalArduino(session.username,session.deviceId,selectedPort,bootstrap.device_secret_hex,currentKeypadConfig());bootstrap.device_secret_hex="";if(!provisioned.firmwareVerified)throw new Error("업로드한 펌웨어를 검증하지 못했습니다.");await finishPhysicalPinSetup(selectedPort,bootstrap.setup_id);setArduinoStatus(`${provisioned.board} · ${provisioned.port} 키패드 PIN 설정 완료`);return provisioned}
   async function bootstrap(){if(!session)return;setArduinoBusy(true);try{const selectedPort=await resolveArduinoPort();if(bootstrapRequired)await installBootstrapFirmware(selectedPort);const c=await createArduinoChallenge(session,"device.bootstrap");if(!c.pin_required)throw new Error("서버가 키패드 PIN 등록을 활성화하지 못했습니다.");setArduinoStatus(`첫 승인을 위해 키패드 PIN 입력 후 ${keypadConfirmKey} 키를 누르세요.`);const response=await arduinoChallenge(selectedPort,c.nonce,true);await verifyArduinoChallenge(c.challenge_id,response,session,"device.bootstrap");setNotice("첫 장치 승인 완료. 새 세션을 위해 다시 로그인하세요.");setSession(null);setApprovalRequired(false);setBootstrapRequired(false)}catch(e){setNotice(`첫 장치 승인 실패: ${String(e)}`)}finally{setArduinoBusy(false)}}
-  async function changeArduinoPin(){if(!session)return;setArduinoBusy(true);try{const selectedPort=await resolveArduinoPort();const firstSetup=arduinoSetupRequired;if(firstSetup){await installBootstrapFirmware(selectedPort);setArduinoSetupRequired(false)}else{const grant=await authArduino("arduino.pin_setup",selectedPort);const setup=await startArduinoPinProvisioning(session,grant);const provisioned=await provisionLocalArduino(session.username,session.deviceId,selectedPort,setup.device_secret_hex,currentKeypadConfig());setup.device_secret_hex="";if(!provisioned.firmwareVerified)throw new Error("새 키패드 펌웨어 검증에 실패했습니다.");await finishPhysicalPinSetup(selectedPort,setup.setup_id)}setArduinoStatus("새 Arduino 키패드 PIN 적용 완료");setNotice(firstSetup?"이 PC용 Arduino 키패드 설정을 완료했습니다.":"Arduino 키패드 PIN을 안전하게 변경했습니다.")}catch(e){setNotice(`Arduino PIN 설정 실패: ${String(e)}`)}finally{setArduinoBusy(false)}}
+  async function changeArduinoPin(){if(!session)return;setArduinoBusy(true);try{const selectedPort=await resolveArduinoPort();const firstSetup=arduinoSetupRequired;if(firstSetup){await installBootstrapFirmware(selectedPort);setArduinoSetupRequired(false)}else{await requireArduinoFirmware();const grant=await authArduino("arduino.pin_setup",selectedPort);const setup=await startArduinoPinProvisioning(session,grant);const provisioned=await provisionLocalArduino(session.username,session.deviceId,selectedPort,setup.device_secret_hex,currentKeypadConfig());setup.device_secret_hex="";if(!provisioned.firmwareVerified)throw new Error("새 키패드 펌웨어 검증에 실패했습니다.");await finishPhysicalPinSetup(selectedPort,setup.setup_id)}setArduinoStatus("새 Arduino 키패드 PIN 적용 완료");setNotice(firstSetup?"이 PC용 Arduino 키패드 설정을 완료했습니다.":"Arduino 키패드 PIN을 안전하게 변경했습니다.")}catch(e){setNotice(`Arduino PIN 설정 실패: ${String(e)}`)}finally{setArduinoBusy(false)}}
   async function migrateLegacyKeypadFirmware(){if(!session)return;setArduinoBusy(true);try{const selectedPort=await resolveArduinoPort();setNotice("기존 장치 결속을 유지하면서 키패드 펌웨어로 전환 중입니다.");const result=await upgradeLocalArduinoKeypad(session.username,session.deviceId,selectedPort,currentKeypadConfig());if(!result.firmwareVerified)throw new Error("키패드 펌웨어 검증에 실패했습니다.");setNotice(`전환 완료 · 키패드에서 기존 PIN 입력 후 ${keypadConfirmKey} 키를 누르세요.`);await authArduino("device.approve",selectedPort);setArduinoStatus("기존 Arduino를 키패드 방식으로 전환하고 인증했습니다.");setNotice("키패드 펌웨어 전환 완료. 이제 PIN은 앱에 입력하지 않습니다.")}catch(e){setNotice(`기존 Arduino 키패드 전환 실패: ${String(e)}`)}finally{setArduinoBusy(false)}}
   async function hardwareDeviceAction(action: "approve" | "revoke" | "revoke-all", deviceId?: string) {
     if (!session) throw new Error("다시 로그인하세요.");
@@ -1561,11 +1575,11 @@ function App(){
     {notice&&<p className="auth-notice" role="status">{notice}</p>}
   </section></div></main>;
   }
-  if (approvalRequired && (!bootstrapRequired || !desktop)) return (
+  if (approvalRequired && (!bootstrapRequired || !desktop || firmwareAvailable === false)) return (
     <main className="auth-shell"><section className="auth-card">
       <BrandMark className="brand-mark"/>
       <h1>{isAndroidApp ? "Android 장치 승인 대기" : desktop ? "장치 승인 대기" : "웹 장치 승인 대기"}</h1>
-      {bootstrapRequired ? <p>이 서버는 첫 장치를 등록할 때 Arduino를 확인합니다. Windows 앱에서 계정의 첫 장치 승인을 완료하세요.</p>
+      {bootstrapRequired ? <p>이 서버는 첫 장치를 등록할 때 Arduino를 확인합니다. 개인 펌웨어를 준비한 Windows 앱에서 이 계정의 첫 장치를 설정하세요.</p>
         : <>
           <p>새 장치 <small>{session.deviceId}</small></p>
           <div>승인 확인 코드 <code className="approval-code" aria-label="승인 확인 코드">{approvalCode || "확인 불가"}</code></div>
@@ -1578,7 +1592,7 @@ function App(){
       {notice && <p role="status">{notice}</p>}
     </section></main>
   );
-  if(approvalRequired)return <main className="auth-shell"><section className="auth-card keypad-auth-card"><h1>장치 승인 대기</h1><p className="notice">비밀번호만으로 새 장치를 신뢰하지 않습니다.</p><p className="notice">지원되는 Arduino가 한 대만 연결되었을 때에만 자동으로 선택합니다.</p><p className="warning">승인 확인 코드: <strong>{approvalCode||"확인 불가"}</strong></p><button className="link" onClick={()=>void refreshArduinoPorts()} disabled={arduinoBusy||arduinoDetecting}>{arduinoDetecting?"Arduino 찾는 중...":"Arduino 다시 찾기"}</button>{bootstrapRequired&&<div className="pin-panel"><strong>Arduino 키패드 PIN 설정</strong><p>앱에는 PIN을 입력하지 않습니다. 펌웨어가 올라간 뒤 키패드에서 새 PIN을 두 번 입력합니다.</p>{keypadSettings}</div>}{bootstrapRequired&&<button className="primary" onClick={()=>void bootstrap()} disabled={arduinoBusy||arduinoDetecting}>{arduinoBusy?"Arduino 설정 중...":"Arduino 자동 설정 및 첫 장치 승인"}</button>}<p className="notice">{arduinoStatus}</p><button className="link" onClick={()=>{lockCryptoProfile();setSession(null)}}>로그인 화면으로</button><p>{notice}</p></section></main>;
+  if(approvalRequired)return <main className="auth-shell"><section className="auth-card keypad-auth-card"><h1>장치 승인 대기</h1><p className="notice">비밀번호만으로 새 장치를 신뢰하지 않습니다.</p><p className="notice">지원되는 Arduino가 한 대만 연결되었을 때에만 자동으로 선택합니다.</p><p className="warning">승인 확인 코드: <strong>{approvalCode||"확인 불가"}</strong></p><button className="link" onClick={()=>void refreshArduinoPorts()} disabled={arduinoBusy||arduinoDetecting}>{arduinoDetecting?"Arduino 찾는 중...":"Arduino 다시 찾기"}</button>{bootstrapRequired&&<div className="pin-panel"><strong>Arduino 키패드 PIN 설정</strong><p>앱에는 PIN을 입력하지 않습니다. 펌웨어가 올라간 뒤 키패드에서 새 PIN을 두 번 입력합니다.</p>{keypadSettings}</div>}{bootstrapRequired&&<button className="primary" onClick={()=>void bootstrap()} disabled={!firmwareAvailable||arduinoBusy||arduinoDetecting}>{arduinoBusy?"Arduino 설정 중...":"Arduino 자동 설정 및 첫 장치 승인"}</button>}<p className="notice">{arduinoStatus}</p><button className="link" onClick={()=>{lockCryptoProfile();setSession(null)}}>로그인 화면으로</button><p>{notice}</p></section></main>;
 
   if (adminMode && session) {
     const closeAdmin = () => { history.pushState({}, "", "/"); setAdminMode(false); };
@@ -1949,10 +1963,11 @@ function App(){
         <header><strong>{desktop?"Arduino 설정":"Arduino 연결"}</strong><button disabled={arduinoBusy} onClick={()=>setShowArduino(false)}>닫기</button></header>
         {desktop?<div className="arduino-panel">
           <strong>Arduino 키패드 추가 인증</strong>
-          <p className="notice">지원 모델이 한 대만 연결됐을 때만 자동 선택하며, 현재 PIN 인증 뒤에만 펌웨어와 키바인딩을 바꿉니다.</p>
-          {arduinoSetupRequired&&<p className="warning">이 승인 장치에서 사용할 Arduino와 키패드를 처음 설정하세요.</p>}
+          <p className="notice">지원되는 Arduino 한 대를 USB에 연결하면 자동으로 선택합니다.</p>
+          {firmwareAvailable && arduinoSetupRequired&&<p className="warning">이 승인 장치에서 사용할 Arduino와 키패드를 처음 설정하세요.</p>}
           <div className="arduino-controls"><button onClick={()=>void refreshArduinoPorts()} disabled={arduinoBusy||arduinoDetecting}>{arduinoDetecting?"찾는 중...":"Arduino 다시 찾기"}</button><button onClick={()=>{setArduinoBusy(true);void authArduino("arduino.connect").catch(e=>setArduinoStatus(String(e))).finally(()=>setArduinoBusy(false))}} disabled={arduinoBusy||arduinoSetupRequired}>자동 연결 테스트</button></div>
-          <details open={arduinoSetupRequired}><summary>{arduinoSetupRequired?"이 PC용 Arduino 키패드 처음 설정":"키패드 PIN·키바인딩 변경"}</summary>{keypadSettings}<div className="pin-change">{!arduinoSetupRequired&&<button onClick={()=>void migrateLegacyKeypadFirmware()} disabled={arduinoBusy}>기존 펌웨어를 키패드용으로 전환</button>}<button onClick={()=>void changeArduinoPin()} disabled={arduinoBusy}>{arduinoSetupRequired?"키패드 설정 시작":"현재 PIN 인증 후 키바인딩·PIN 다시 적용"}</button></div></details>
+          {firmwareAvailable === false && <p className="notice">{FIRMWARE_SETUP_NOTICE}</p>}
+          {firmwareAvailable && <details open={arduinoSetupRequired}><summary>{arduinoSetupRequired?"이 PC용 Arduino 키패드 처음 설정":"키패드 PIN·키바인딩 변경"}</summary>{keypadSettings}<div className="pin-change">{!arduinoSetupRequired&&<button onClick={()=>void migrateLegacyKeypadFirmware()} disabled={arduinoBusy}>기존 펌웨어를 키패드용으로 전환</button>}<button onClick={()=>void changeArduinoPin()} disabled={arduinoBusy}>{arduinoSetupRequired?"키패드 설정 시작":"현재 PIN 인증 후 키바인딩·PIN 다시 적용"}</button></div></details>}
           <small>{arduinoStatus}</small>
         </div>:<div className="arduino-panel">
           <strong>설정된 Arduino 연결</strong>
