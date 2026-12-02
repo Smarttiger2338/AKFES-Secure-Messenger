@@ -47,7 +47,7 @@ export async function decryptFileBytes(payload:{ciphertextB64:string;nonceB64:st
 export async function arduinoChallenge(port:string,nonce:string,keypad=false){if(!isTauri())throw new Error("Arduino 관리는 Windows 앱에서만 지원합니다.");return invoke<string>("arduino_challenge",{port,nonce,keypad})}
 export async function arduinoEnrollPin(port:string){if(!isTauri())throw new Error("Arduino 관리는 Windows 앱에서만 지원합니다.");return invoke<string>("arduino_enroll_pin",{port})}
 export interface ArduinoPortInfo{port:string;label:string;board:string|null;supported:boolean}
-export interface ArduinoProvisionResult{port:string;board:string;sketchPath:string;firmwareVerified:boolean}
+export interface ArduinoProvisionResult{port:string;board:string;firmwareVerified:boolean}
 export interface ArduinoKeypadConfig{columns:3|4;rowPins:number[];columnPins:number[];keymap:string;clearKey:string;confirmKey:string}
 export async function listArduinoPorts(){if(!isTauri())return[];return invoke<ArduinoPortInfo[]>("list_arduino_ports")}
 export async function arduinoFirmwareAvailable(){return isTauri() && invoke<boolean>("arduino_firmware_available")}

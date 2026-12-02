@@ -20,7 +20,13 @@ jobs:
         with:
           fetch-depth: 0
       - run: python3 scripts/check_publish.py --history --require-firmware-archive
-      - run: python3 -m unittest discover -s scripts/tests -p test_publish_check.py
+      - name: Install age for the firmware archive round-trip test
+        run: |
+          if ! command -v age-keygen >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y age
+          fi
+      - run: python3 -m unittest scripts.tests.test_publish_check scripts.tests.test_firmware_archive
 
   client:
     runs-on: ubuntu-latest

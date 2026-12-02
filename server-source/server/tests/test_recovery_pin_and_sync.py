@@ -339,7 +339,7 @@ def test_pin_key_is_device_and_pin_bound_without_storing_plain_pin():
     assert a != b
     assert a != c
     wrapped=_wrap_pin_key("00000000-0000-0000-0000-000000000001",a)
-    assert bytes.fromhex(wrapped)!=a
+    assert wrapped.startswith('kw2:') and len(wrapped)<=64
     assert _unwrap_pin_key("00000000-0000-0000-0000-000000000001",wrapped)==a
 
 
