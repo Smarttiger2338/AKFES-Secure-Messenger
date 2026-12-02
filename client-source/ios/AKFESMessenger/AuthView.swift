@@ -3,6 +3,7 @@ import UIKit
 
 struct RootView: View {
     @ObservedObject var auth: AuthStore
+    @State private var showingArduinoGuide = false
 
     var body: some View {
         Group {
@@ -16,6 +17,24 @@ struct RootView: View {
                         Task { await auth.logout() }
                     }
                     .id("\(session.userID):\(session.deviceID)")
+                    .safeAreaInset(edge: .bottom) {
+                        if auth.offersArduinoRegistration {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("비밀채팅에 Arduino를 사용할까요?").font(.headline)
+                                Text("일반 대화는 바로 시작할 수 있어요. 보드는 Windows 앱에서 등록합니다.").font(.subheadline)
+                                HStack {
+                                    Button("Windows 등록 안내") { showingArduinoGuide = true }
+                                    Spacer()
+                                    Button("건너뛰기") { auth.offersArduinoRegistration = false }
+                                        .accessibilityIdentifier("arduino.skip")
+                                }
+                            }
+                            .padding().background(.regularMaterial)
+                        }
+                    }
+                    .sheet(isPresented: $showingArduinoGuide, onDismiss: { auth.offersArduinoRegistration = false }) {
+                        ArduinoSetupGuide()
+                    }
                 }
             } else {
                 AuthView(auth: auth)
@@ -126,15 +145,6 @@ struct AuthView: View {
             .accessibilityIdentifier("auth.submit")
             .disabled(auth.isBusy || username.isEmpty || password.isEmpty)
             .opacity(auth.isBusy || username.isEmpty || password.isEmpty ? 0.6 : 1)
-
-            if auth.canForgetDevice {
-                Button("이 기기를 새 장치로 다시 등록") {
-                    auth.forgetCurrentDeviceBinding(username: username)
-                }
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(AppPalette.secondaryAccent)
-                .frame(maxWidth: .infinity)
-            }
 
             privacyNote
         }
@@ -284,9 +294,11 @@ private struct DeviceApprovalView: View {
                 VStack(spacing: 9) {
                     Text("장치 승인을 기다리고 있어요")
                         .font(.system(size: 25, weight: .bold))
-                    Text(session.bootstrapRequired
+                    Text(session.arduinoDeviceApproval == true
+                         ? "이 계정은 새 기기에 Arduino 확인을 사용합니다. 보드를 사용할 수 있는 기존 로그인 기기에서 ‘기기 관리’를 열고 아래 코드로 이 기기를 승인하세요."
+                         : session.bootstrapRequired
                          ? "현재 보안 정책에서는 첫 장치 활성화를\n데스크톱 AKFES에서 완료해야 합니다."
-                         : "기존에 승인된 AKFES 장치에서\n이 iPhone을 확인해 주세요.")
+                         : "기존에 승인된 AKFES 장치에서\n이 기기를 확인해 주세요.")
                         .font(.system(size: 14))
                         .multilineTextAlignment(.center)
                         .foregroundStyle(AppPalette.tertiaryText)
@@ -326,7 +338,7 @@ private struct DeviceApprovalView: View {
                 .buttonStyle(.plain)
                 .disabled(auth.isBusy)
 
-                Button("로그아웃") { Task { await auth.logout() } }
+                Button("로그인 화면으로") { Task { await auth.logout() } }
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(AppPalette.tertiaryText)
                 Spacer()

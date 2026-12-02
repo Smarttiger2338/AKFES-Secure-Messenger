@@ -22,7 +22,6 @@ from app.core.database import AsyncSessionLocal, init_db
 from app.main import app
 from app.routers.arduino import _pin_key, _unwrap_pin_key, _wrap_pin_key, bootstrap_provisioning, commit_pin_provisioning
 from app.routers.admin import _challenge, _consume_grant, _grant, _open, _seal, _take_challenge, _totp, _verify_totp
-from app.routers.auth import _approval_code
 from app.routers.devices import device_info
 from app.routers.profile import _normalize
 from app.core.config import settings
@@ -34,8 +33,8 @@ from app.models import schemas
 from fastapi import Response
 
 
-def _device_payload(username: str, password: str, device_name: str = "Test Windows") -> dict:
-    identity = Ed25519PrivateKey.generate()
+def _device_payload(username: str, password: str, device_name: str = "Test Windows", identity=None) -> dict:
+    identity = identity or Ed25519PrivateKey.generate()
     identity_public = base64.b64encode(
         identity.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     ).decode()
@@ -55,23 +54,18 @@ def _device_payload(username: str, password: str, device_name: str = "Test Windo
     }
 
 
-def test_interrupted_registration_can_resume_and_replacement_login_can_bootstrap():
-    first = _device_payload("resume_user", "correct horse battery staple")
-    with TestClient(app, base_url="http://localhost") as client:
-        created = client.post("/api/auth/register", json=first)
+def test_registration_and_login_work_with_legacy_first_device_setting(monkeypatch):
+    monkeypatch.setattr(settings, 'REQUIRE_FIRST_DEVICE_ARDUINO', True)
+    first = _device_payload('optional_' + uuid.uuid4().hex[:10], 'correct horse battery staple')
+    with TestClient(app, base_url='http://localhost') as client:
+        created = client.post('/api/auth/register', json=first)
         assert created.status_code == 201, created.text
-        assert created.json()["bootstrap_required"] is True
-
-        resumed = client.post("/api/auth/register", json=first)
-        assert resumed.status_code == 201, resumed.text
-        assert resumed.json()["registration_resumed"] is True
-        assert resumed.json()["bootstrap_required"] is True
-
-        replacement = _device_payload("resume_user", first["password"], "Replacement Web")
-        login = client.post("/api/auth/login", json=replacement)
-        assert login.status_code == 200, login.text
-        assert login.json()["requires_approval"] is True
-        assert login.json()["bootstrap_required"] is True
+        auth = created.json()
+        assert not auth['requires_approval'] and not auth['bootstrap_required'] and auth['arduino_setup_required']
+        replacement = _device_payload(first['username'], first['password'], 'Replacement Web')
+        logged = client.post('/api/auth/login', json=replacement)
+        assert logged.status_code == 200 and not logged.json()['requires_approval']
+        assert client.post('/api/auth/register', json=first).status_code == 403
 
 
 def test_registration_and_login_matrix(monkeypatch):
@@ -287,7 +281,7 @@ def test_active_session_can_rotate_its_memory_only_access_token(monkeypatch):
         assert data["session_token"] != first
 
 
-def test_unknown_additional_device_stays_pending_even_when_arduino_is_optional(monkeypatch):
+def test_new_signed_device_can_login_directly_with_or_without_a_stale_id(monkeypatch):
     monkeypatch.setattr(settings, "REQUIRE_FIRST_DEVICE_ARDUINO", False)
     username = f"pending_{uuid.uuid4().hex[:10]}"
     password = "correct horse battery staple"
@@ -303,9 +297,9 @@ def test_unknown_additional_device_stays_pending_even_when_arduino_is_optional(m
                 replacement["device_id"] = supplied_id
             login = client.post("/api/auth/login", json=replacement)
             assert login.status_code == 200, login.text
-            assert login.json()["requires_approval"] is True
-            denied = client.get("/api/conversations", headers={"Authorization": f"Bearer {login.json()['session_token']}"})
-            assert denied.status_code == 403, denied.text
+            assert login.json()["requires_approval"] is False
+            conversations = client.get("/api/conversations", headers={"Authorization": f"Bearer {login.json()['session_token']}"})
+            assert conversations.status_code == 200, conversations.text
 
 
 @pytest.mark.asyncio
@@ -343,7 +337,7 @@ def test_pin_key_is_device_and_pin_bound_without_storing_plain_pin():
     assert _unwrap_pin_key("00000000-0000-0000-0000-000000000001",wrapped)==a
 
 
-def test_reapproval_code_and_fingerprint_use_the_pending_identity():
+def test_device_list_uses_the_registered_identity_even_for_legacy_pending_changes():
     device = Device(
         device_id=str(uuid.uuid4()),
         user_id=str(uuid.uuid4()),
@@ -352,10 +346,10 @@ def test_reapproval_code_and_fingerprint_use_the_pending_identity():
         device_name="Changed Device",
         status="pending",
     )
-    expected = hashlib.sha256(b"new-identity").hexdigest()
-    assert _approval_code(device) == expected[:8].upper()
+    expected = hashlib.sha256(b"old-identity").hexdigest()
     info = device_info(device, "another-device")
-    assert info.identity_public_key == "new-identity"
+    assert info.identity_public_key == "old-identity"
+    assert info.approval_code is None
     assert info.key_fingerprint == expected[:32]
 
 

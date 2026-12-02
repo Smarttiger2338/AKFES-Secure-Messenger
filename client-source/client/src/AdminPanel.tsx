@@ -210,7 +210,7 @@ function AdminUserDialog({ user, session, status, onClose, onUpdated }: {
         <h3>등록된 장치</h3>
         {devices.data ? <>
           {!devices.data.devices.length && <p className="ops-state">이 페이지에 장치가 없습니다.</p>}
-          <ul className="ops-device-list">{devices.data.devices.map(device => <li key={device.device_id}>
+          <ul className="ops-device-list">{devices.data.devices.map(device => <li key={device.device_id} data-device-id={device.device_id}>
             <div><strong>{device.device_name}</strong><small>최근 접속 {date(device.last_seen)}</small></div>
             <span className="ops-pill" data-state={device.status === "approved" ? "allowed" : device.status === "revoked" ? "denied" : "waiting"}>
               {deviceLabels[device.status] ?? device.status}

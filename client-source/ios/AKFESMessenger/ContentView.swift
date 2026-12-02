@@ -32,6 +32,8 @@ struct ContentView: View {
 
     @State private var showingProtection = false
     @State private var showingProfile = false
+    @State private var showingDevices = false
+    @State private var showingArduinoGuide = false
     @State private var showingSearch = false
     @State private var messageQuery = ""
     @State private var visibleRowIDs: Set<String> = []
@@ -276,6 +278,8 @@ struct ContentView: View {
                 .presentationBackground(AppPalette.sheetBackground)
         }
         .sheet(isPresented: $showingProfile) { ProfileSettingsView(session: session) }
+        .sheet(isPresented: $showingDevices) { AccountDevicesView(session: session) }
+        .sheet(isPresented: $showingArduinoGuide) { ArduinoSetupGuide() }
         .fileImporter(
             isPresented: $showingFileImporter,
             allowedContentTypes: [.item],
@@ -359,7 +363,7 @@ struct ContentView: View {
 
     private var timelineVisible: Bool {
         scenePhase == .active && !inboxObscured && calls.active == nil && calls.errorMessage == nil
-            && !showingSearch && !showingProtection && !showingProfile && !showingFileImporter
+            && !showingSearch && !showingProtection && !showingProfile && !showingDevices && !showingArduinoGuide && !showingFileImporter
             && !showingFileExporter && !confirmingDeliveryRetry && !confirmingDeliveryDismissal
     }
 
@@ -434,6 +438,8 @@ struct ContentView: View {
                 }
                 if conversation.type == "direct" && typeSize.isAccessibilitySize { callActions }
                 Button("프로필 및 개인정보") { showingProfile = true }
+                Button("기기 관리") { showingDevices = true }
+                Button("Arduino 비밀채팅 안내") { showingArduinoGuide = true }
                 Button("로그아웃", role: .destructive, action: onLogout)
             } label: {
                 Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)

@@ -64,20 +64,28 @@ export class HttpResponseError extends Error {
   }
 }
 
-async function readError(response: Response): Promise<string> {
+export class DeviceProofRequiredError extends HttpResponseError {
+  constructor(readonly deviceId: string) { super(409, "기기 키를 확인해야 합니다."); }
+}
+
+async function readError(response: Response): Promise<HttpResponseError> {
   const fallback = `${response.status} ${response.statusText}`.trim();
   try {
     const body = await response.json();
     const detail = body?.detail ?? body?.error?.message;
-    if (typeof detail === "string") return detail.slice(0, 1000) || fallback;
+    if (response.status === 409 && detail?.code === "device_proof_required" &&
+        typeof detail.device_id === "string" && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(detail.device_id)) {
+      return new DeviceProofRequiredError(detail.device_id);
+    }
+    if (typeof detail === "string") return new HttpResponseError(response.status, detail.slice(0, 1000) || fallback);
     if (Array.isArray(detail)) {
-      return detail.slice(0, 5).map(item => {
+      return new HttpResponseError(response.status, detail.slice(0, 5).map(item => {
         const location = Array.isArray(item?.loc) ? item.loc.join(".") : "request";
         return `${location}: ${String(item?.msg ?? item?.type ?? "invalid value")}`;
-      }).join(", ").slice(0, 1000) || fallback;
+      }).join(", ").slice(0, 1000) || fallback);
     }
   } catch { /* Keep the HTTP status when an error has no JSON body. */ }
-  return fallback;
+  return new HttpResponseError(response.status, fallback);
 }
 
 async function requestWithDeadline<T>(
@@ -99,7 +107,7 @@ async function requestWithDeadline<T>(
     if (response.status === 401 && token) {
       for (const listener of unauthorizedListeners) listener(token);
     }
-    if (!response.ok) throw new HttpResponseError(response.status, await readError(response));
+    if (!response.ok) throw await readError(response);
     return await read(response);
   } catch (error) {
     if (timedOut) throw new RequestTimeoutError();
@@ -124,7 +132,7 @@ export async function checkMacSharedServer(): Promise<void> {
     throw new Error("서버 저장소와 실시간 연결이 아직 준비되지 않았습니다.");
   }
 }
-export interface AuthPayload { user_id:string;username:string;device_id:string;session_token:string;is_new_device?:boolean;requires_approval?:boolean;key_changed?:boolean;bootstrap_required?:boolean;registration_resumed?:boolean;arduino_setup_required?:boolean;trusted_approval_available?:boolean;approval_code?:string|null; }
+export interface AuthPayload { user_id:string;username:string;device_id:string;session_token:string;arduino_device_approval?:boolean;is_new_device?:boolean;requires_approval?:boolean;key_changed?:boolean;bootstrap_required?:boolean;registration_resumed?:boolean;arduino_setup_required?:boolean;trusted_approval_available?:boolean;approval_code?:string|null; }
 export const register=(body:Record<string,unknown>)=>authRequest<AuthPayload>("/api/auth/register",{method:"POST",body:JSON.stringify(body)});
 export const login=(body:Record<string,unknown>)=>authRequest<AuthPayload>("/api/auth/login",{method:"POST",body:JSON.stringify(body)});
 export const refreshSession=(s:Session)=>authRequest<AuthPayload>("/api/auth/refresh",{method:"POST"},s.token);
@@ -192,20 +200,34 @@ export function downloadEncryptedFile(fileId: string, s: Session): Promise<Uint8
     return bytes;
   }, 120_000);
 }
-export const getPendingDeviceStatus = (session: Session) =>
+export const getDeviceStatus = (session: Session) =>
   authRequest<AuthPayload>("/api/auth/device-status", {}, session.token);
 export async function listDevices(s:Session,signal?:AbortSignal){return (await request<{devices:DeviceInfo[]}>("/api/devices",{signal},s.token)).devices}
-export function confirmTrustedDevice(device: DeviceInfo, code: string, password: string, session: Session) {
-  return authRequest(`/api/auth/devices/${encodeURIComponent(device.device_id)}/confirm`, {
-    method: "POST",
-    body: JSON.stringify({password, approval_code: code, identity_public_key: device.identity_public_key, device_public_key: device.device_public_key}),
+export const revokeDevice = (id: string, session: Session, password: string) =>
+  authRequest(`/api/auth/devices/${encodeURIComponent(id)}/revoke`, {method: "POST", body: JSON.stringify({password})}, session.token);
+export const revokeAllOtherDevices = (session: Session, password: string) =>
+  authRequest("/api/auth/devices/revoke-all-except-current", {method: "POST", body: JSON.stringify({password})}, session.token);
+export const changeDeviceApprovalPolicy = (session: Session, enabled: boolean, password: string, grant: string) =>
+  authRequest<{enabled: boolean}>("/api/auth/device-approval-policy", {
+    method: "POST", headers: {"X-Arduino-Grant": grant}, body: JSON.stringify({enabled, password}),
   }, session.token);
-}
-export async function approveDevice(id:string,s:Session,g:string){await request(`/api/devices/${encodeURIComponent(id)}/approve`,{method:"POST",headers:{"X-Arduino-Grant":g}},s.token)}
-export async function revokeDevice(id:string,s:Session,g:string){await request(`/api/devices/${encodeURIComponent(id)}/revoke`,{method:"POST",headers:{"X-Arduino-Grant":g}},s.token)}
-export async function revokeAllOtherDevices(s:Session,g:string){await request("/api/devices/revoke-all-except-current",{method:"POST",headers:{"X-Arduino-Grant":g}},s.token)}
+export const approveLoginDevice = (session: Session, device: DeviceInfo, code: string, password: string, grant: string) =>
+  authRequest(`/api/auth/devices/${encodeURIComponent(device.device_id)}/confirm`, {
+    method: "POST", headers: {"X-Arduino-Grant": grant},
+    body: JSON.stringify({approval_code: code, password, identity_public_key: device.identity_public_key, device_public_key: device.device_public_key}),
+  }, session.token);
+export const rebindArduino = (session: Session, grant: string) => authRequest<{status: string; device_id: string}>(
+  "/api/arduino/rebind", {method: "POST", headers: {"X-Arduino-Grant": grant}}, session.token);
 export const createArduinoChallenge=(s:Session,action:string)=>authRequest<{challenge_id:string;nonce:string;expires_at:string;action:string;pin_required:boolean}>("/api/arduino/challenge",{method:"POST",body:JSON.stringify({action})},s.token);
-export const getArduinoBootstrapProvisioning=(s:Session)=>authRequest<{device_id:string;device_secret_hex:string;setup_id:string|null}>("/api/arduino/bootstrap-provisioning",{method:"POST",body:"{}"},s.token);
+export type EnrollmentMode = "first" | "rebind" | "configured";
+export const getEnrollmentStatus = (session: Session) =>
+  authRequest<{mode: EnrollmentMode}>("/api/arduino/enrollment-status", {}, session.token);
+export const firstEnrollmentChallenge = (session: Session) =>
+  authRequest<{challenge_id: string; nonce: string}>("/api/arduino/first-enrollment/challenge", {method: "POST"}, session.token);
+export const startFirstEnrollment = (session: Session, password: string, challengeId: string, proof: string) =>
+  authRequest<{device_id: string; device_secret_hex: string; setup_id: string}>("/api/arduino/first-enrollment/start", {
+    method: "POST", body: JSON.stringify({password, challenge_id: challengeId, device_proof_b64: proof}),
+  }, session.token);
 export const startArduinoPinProvisioning=(s:Session,g:string)=>authRequest<{device_id:string;device_secret_hex:string;setup_id:string}>("/api/arduino/pin-provisioning/start",{method:"POST",headers:{"X-Arduino-Grant":g},body:"{}"},s.token);
 export const commitArduinoPinProvisioning=(s:Session,setupId:string,pinKeyHex:string)=>authRequest<{status:string;device_id:string}>("/api/arduino/pin-provisioning/commit",{method:"POST",body:JSON.stringify({setup_id:setupId,pin_key_hex:pinKeyHex})},s.token);
 export const verifyArduinoChallenge=(challengeId:string,responseHex:string,s:Session,action:string)=>authRequest<{verified:boolean;grant_id:string;action:string;message:string}>("/api/arduino/verify",{method:"POST",body:JSON.stringify({challenge_id:challengeId,action,response_hex:responseHex})},s.token);

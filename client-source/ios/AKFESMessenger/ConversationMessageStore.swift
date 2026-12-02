@@ -132,6 +132,9 @@ final class ConversationMessageStore: ObservableObject {
                         session: session,
                         senderDevicePublicKey: verified[wire.senderDeviceID]?.devicePublicKey
                     )
+                    if ["secret_text", "secret_file"].contains(wire.messageType) {
+                        throw MessageFlowError.requiresArduino
+                    }
                     guard ["text", "file"].contains(wire.messageType) else {
                         throw MessageFlowError.unsupportedMessageType
                     }
@@ -516,6 +519,7 @@ final class ConversationMessageStore: ObservableObject {
 
 enum MessageFlowError: LocalizedError {
     case unsupportedMessageType
+    case requiresArduino
     case incompleteRecipients
     case groupDevicesChanged
     case peerHasNoApprovedDevice
@@ -526,6 +530,7 @@ enum MessageFlowError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unsupportedMessageType: return "이 메시지 형식은 아직 iPhone에서 지원하지 않습니다."
+        case .requiresArduino: return "비밀채팅입니다. 등록한 Arduino를 컴퓨터에 연결하고 AKFES 앱이나 지원 브라우저에서 여세요."
         case .incompleteRecipients: return "모든 참여자의 승인 장치와 안전번호를 확인한 후 보낼 수 있습니다."
         case .groupDevicesChanged: return "참여자의 장치가 바뀌어 전송이 중단됐습니다. 보안 정보에서 현재 장치를 확인해 주세요."
         case .peerHasNoApprovedDevice: return "상대방에게 메시지를 받을 수 있는 승인 장치가 없습니다."

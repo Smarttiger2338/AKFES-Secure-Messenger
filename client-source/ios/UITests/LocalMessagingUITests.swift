@@ -8,7 +8,6 @@ final class LocalMessagingUITests: XCTestCase {
         continueAfterFailure = false
         let fixture = try await control("fixture")
         let username = try XCTUnwrap(fixture["username"])
-        let peer = try XCTUnwrap(fixture["peer"])
         let password = try XCTUnwrap(fixture["password"])
         addUIInterruptionMonitor(withDescription: "Optional notifications") { alert in
             guard alert.label.localizedCaseInsensitiveContains("notification") || alert.label.contains("알림") else { return false }
@@ -41,6 +40,28 @@ final class LocalMessagingUITests: XCTestCase {
         }
         XCTAssertTrue(app.buttons["새 대화"].firstMatch.waitForExistence(timeout: 25), app.debugDescription)
         capture("01-registration")
+        let accountCheck = fixture["accountCheck"] == "true"
+        if accountCheck {
+            let skip = app.buttons["arduino.skip"]
+            XCTAssertTrue(skip.waitForExistence(timeout: 10))
+            XCTAssertTrue(app.buttons["Windows 등록 안내"].exists)
+            skip.tap()
+            XCTAssertTrue(skip.waitForNonExistence(timeout: 5))
+
+            app.buttons["계정 메뉴"].tap()
+            app.buttons["기기 관리"].tap()
+            XCTAssertTrue(app.navigationBars["기기 관리"].waitForExistence(timeout: 10))
+            let fields = app.descendants(matching: .any)
+            let off = fields.matching(NSPredicate(format: "label CONTAINS %@ OR value == %@", "꺼짐", "꺼짐")).firstMatch
+            XCTAssertTrue(off.waitForExistence(timeout: 10))
+            XCTAssertTrue(app.staticTexts["이 기기"].waitForExistence(timeout: 10))
+            app.buttons["닫기"].tap()
+
+            app.buttons["계정 메뉴"].tap()
+            app.buttons["Arduino 비밀채팅 안내"].tap()
+            XCTAssertTrue(app.navigationBars["Arduino 비밀채팅"].waitForExistence(timeout: 10))
+            app.buttons["완료"].tap()
+        }
 
         app.buttons["계정 메뉴"].tap()
         app.buttons["로그아웃"].tap()
@@ -53,6 +74,11 @@ final class LocalMessagingUITests: XCTestCase {
         app.buttons["auth.submit"].tap()
         XCTAssertTrue(app.buttons["새 대화"].firstMatch.waitForExistence(timeout: 20))
         capture("02-returning-device-login")
+        if accountCheck {
+            XCTAssertFalse(app.buttons["arduino.skip"].exists)
+            return
+        }
+        let peer = try XCTUnwrap(fixture["peer"])
 
         if fixture["communityCheck"] == "true" {
             try await checkCommunity(fixture)

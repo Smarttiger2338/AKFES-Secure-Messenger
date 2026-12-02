@@ -2,10 +2,9 @@
 
 ## Product purpose
 
-AKFES is a cross-platform secure messenger. Ordinary conversation must remain
-usable from the web and Windows client, while secret content can opt into an
-Arduino-backed local approval step. The service relays ciphertext and delivery
-metadata; plaintext and long-term E2EE private keys remain on user devices.
+AKFES provides end-to-end encrypted messaging across web, desktop and mobile.
+Secret chats require an enrolled Arduino. The service relays ciphertext and
+delivery metadata. Plaintext and long-term E2EE private keys stay on the clients.
 
 The architecture therefore optimizes for four invariants:
 
@@ -14,27 +13,14 @@ The architecture therefore optimizes for four invariants:
    needed for their role;
 3. durable writes use authenticated REST endpoints, while WebSocket carries
    only bounded realtime notifications and signed call signalling;
-4. optional hardware protection cannot make ordinary account login or normal
-   chat unavailable.
-
-## Current-to-target comparison
-
-| Concern | Earlier structure | Target structure now enforced |
-| --- | --- | --- |
-| Web client | React client plus a separate `server-source/web-src` client and legacy generated files | The release builds `client-source/client` and packages its static files under `web/` in the server archive. |
-| Release entry point | Full, server-only, and secret-chat wrappers could package different trees | `AKFES_RELEASE.ps1` is the single entry point; server-only mode still rebuilds the canonical web client |
-| Static deployment | New hashed assets were copied over old assets | Build and server install mirror the new output and delete superseded files |
-| Authentication | Dedicated auth profile with JWT private key and Arduino verifier | Unchanged; private signing and physical-auth secrets remain isolated |
-| REST/message API | General API also accepted WebSocket connections | General API owns durable ciphertext, file, profile, device, social and admin operations only |
-| Realtime | Read-only Node2 credentials existed but no service used them | Dedicated `realtime` profile owns `/ws`, has read-only DB grants and no file/JWT-signing/Arduino capability |
-| Redis | API could publish and subscribe to realtime channels | API only publishes; realtime node publishes ephemeral signals and subscribes for delivery |
-| Request metadata | Uvicorn and Caddy retained general access logs; rate-limit keys contained identifiers | Access logs are disabled and rate-limit identifiers are HMAC-obscured; explicit security audits remain |
+4. ordinary chat requires no board. New-device sign-in requires one only
+   when the account has enabled hardware approval.
 
 ## Runtime architecture
 
 ```mermaid
 flowchart LR
-    Client[Web or Windows client]
+    Client[Web, desktop or mobile client]
     Edge[Caddy edge and static UI]
     Auth[Auth service]
     API[REST API]
@@ -71,12 +57,15 @@ key, and sends credentials to the auth service. The auth service alone verifies
 passwords, issues JWTs, and validates Arduino actions. Other services receive
 only the JWT public key.
 
-On ordinary installations, a new device stays pending until an approved device
-on the same account submits the code displayed on the new device and the
-account password to the auth service. Approval binds the observed public keys
-and invalidates the pending session. The new device signs in again to use
-ordinary messaging. Installations configured for hardware enrollment continue
-to require Arduino approval.
+Accounts can register and sign in without hardware. First-board enrollment is
+optional and requires a fresh password and proof of the signed-in device key.
+A separate account preference controls hardware approval of new devices. When
+enabled, a new device stays pending until the owner proves possession of an
+enrolled board, either directly or from an existing signed-in device using
+the new device's confirmation code. Approval binds the signing keys to the
+device and invalidates its pending session. Removing a device requires account
+reauthentication. Registering a board for secret content leaves the login
+preference unchanged.
 
 ### Message send and receive
 
@@ -99,35 +88,18 @@ plaintext media.
 - `client-source/client/src`: presentation and application orchestration.
 - `client-source/client/src/crypto.ts`: platform-neutral crypto port.
 - `client-source/client/src/web-crypto.ts`: browser crypto adapter.
-- `client-source/client/src-tauri`: Windows secure-storage, Arduino and native
-  crypto adapter.
+- `client-source/client/src-tauri`: desktop and Android integration, native
+  key storage and supported USB board operations.
+- `client-source/ios`: SwiftUI, Keychain and the native iOS messaging client.
 - `client-source/akfes-core`: reusable Rust E2EE primitives.
-- `server-source/server/app/routers`: transport validation only.
+- `server-source/server/app/routers`: authenticated REST and WebSocket handlers.
 - `server-source/server/app/services`: authorization and state-transition
   policy shared by transports.
 - `server-source/deploy`: runtime privilege boundaries and release validation.
 
-## Removed components
+## Release
 
-- `server-source/web-src`: duplicate legacy browser client.
-- legacy `server-source/web/app.js`, `styles.css`, and `web-crypto.js`.
-- `AKFES_SECRET_CHAT_RELEASE.ps1`: referenced obsolete source directory names.
-- `PACKAGE_AND_DEPLOY_AKFES_SERVER.ps1`: could deploy a stale web build.
-- general Caddy request access history containing raw client IP metadata.
-
-## Remaining structural work
-
-The next safe refactor is internal and protocol-preserving:
-
-- split the large React `App.tsx` into session, realtime, conversation,
-  composer, device-trust and secret-content application modules;
-- split the large Tauri command module into credential-store, E2EE, Arduino and
-  command-registration modules without changing its ACL;
-- replace hand-maintained TypeScript/Python wire shapes with generated contract
-  tests or a shared versioned schema;
-- replace conversation-list N+1 database reads with bounded aggregate queries;
-- add integration tests that launch auth, API and realtime profiles with their
-  production database grants and prove forbidden writes fail.
-
-Those changes should be delivered independently from protocol changes so each
-can be rolled back without invalidating stored keys or ciphertext.
+`AKFES_RELEASE.ps1` builds the shared web client and packages its current
+assets under `web/` in the server archive. Deployment replaces superseded
+assets. Caddy and Uvicorn disable access logs. The server hashes rate-limit
+identifiers with HMAC and retains explicit security audit events.

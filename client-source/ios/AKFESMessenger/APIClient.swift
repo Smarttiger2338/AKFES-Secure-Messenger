@@ -57,12 +57,14 @@ private struct ChallengeBody: Encodable {
 enum APIRequestError: LocalizedError {
     case transport(String)
     case http(Int, String)
+    case deviceProofRequired(String)
     case invalidResponse
 
     var errorDescription: String? {
         switch self {
         case let .transport(message): return message
         case let .http(_, message): return message
+        case .deviceProofRequired: return "이 기기의 로그인 키를 다시 확인해 주세요."
         case .invalidResponse: return "서버 응답을 확인할 수 없습니다."
         }
     }
@@ -234,6 +236,18 @@ struct APIClient {
 
     func deviceStatus(token: String) async throws -> AuthResponse {
         try await request(path: "/api/auth/device-status", token: token, service: .auth)
+    }
+
+    func accountDevices(session auth: AuthSession) async throws -> [AccountDevice] {
+        struct Result: Decodable { let devices: [AccountDevice] }
+        let result: Result = try await request(path: "/api/devices", token: auth.token)
+        return result.devices
+    }
+
+    func revokeDevice(_ id: String, password: String, session auth: AuthSession) async throws {
+        guard UUID(uuidString: id) != nil, id != auth.deviceID else { throw APIRequestError.invalidResponse }
+        let _: EmptyResponse = try await request(path: "/api/auth/devices/\(id)/revoke", method: "POST",
+                                                body: ["password": password], token: auth.token, service: .auth)
     }
 
     func logout(token: String) async throws {
@@ -589,6 +603,11 @@ struct APIClient {
         }
         guard let http = response as? HTTPURLResponse else { throw APIRequestError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else {
+            if path == "/api/auth/login", http.statusCode == 409,
+               let response = try? JSONDecoder().decode(DeviceProofNotice.self, from: data),
+               response.detail.code == "device_proof_required", UUID(uuidString: response.detail.device_id) != nil {
+                throw APIRequestError.deviceProofRequired(response.detail.device_id)
+            }
             let message = (try? decoder.decode(APIErrorEnvelope.self, from: data).detail)
                 ?? "요청을 처리하지 못했습니다. (\(http.statusCode))"
             throw APIRequestError.http(http.statusCode, message)
@@ -618,6 +637,10 @@ struct APIClient {
 
 private struct EmptyBody: Encodable {}
 private struct EmptyResponse: Decodable {}
+private struct DeviceProofNotice: Decodable {
+    struct Detail: Decodable { let code: String; let device_id: String }
+    let detail: Detail
+}
 private enum APIService { case api, auth }
 
 final class AKFESTransportDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {

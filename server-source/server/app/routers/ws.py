@@ -44,6 +44,8 @@ async def websocket_endpoint(websocket: WebSocket):
         if auth.get('type') != 'auth' or not isinstance(auth.get('token'), str):
             raise ValueError('invalid auth')
         token = auth['token']
+    except WebSocketDisconnect:
+        return
     except Exception:
         await websocket.close(code=4001, reason='Invalid authentication frame')
         return
@@ -65,12 +67,12 @@ async def websocket_endpoint(websocket: WebSocket):
     if not await manager.register_accepted(user.id, device.device_id, websocket):
         await websocket.close(code=4008, reason='Too many WebSocket connections')
         return
-    await websocket.send_json({'type':'ready','user_id':user.id,'device_id':device.device_id})
     next_verify = monotonic() + settings.WS_SESSION_REVALIDATE_SECONDS
     last_activity = monotonic()
     typing_conversation_id = None
     typing_targets = []
     try:
+        await websocket.send_json({'type':'ready','user_id':user.id,'device_id':device.device_id})
         while True:
             deadline = min(next_verify, last_activity + settings.WS_IDLE_TIMEOUT_SECONDS)
             try:
@@ -205,9 +207,8 @@ async def websocket_endpoint(websocket: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
-        if user is not None and typing_conversation_id:
+        manager.disconnect(user.id, websocket)
+        if typing_conversation_id:
             event={'type':'typing_stop','conversation_id':typing_conversation_id,'user_id':user.id,'expires_in_ms':0}
             for target in typing_targets:
                 await event_bus.publish_to_user(target,event)
-        if user is not None:
-            manager.disconnect(user.id, websocket)

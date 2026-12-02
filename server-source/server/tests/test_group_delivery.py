@@ -114,3 +114,48 @@ async def test_single_message_with_one_recipient_device(monkeypatch, room_type):
         publish.assert_awaited_once()
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_secret_delivery_checks_enrollment_and_each_device_gate(monkeypatch):
+    engine = create_async_engine('sqlite+aiosqlite:///:memory:')
+    monkeypatch.setattr(conversations, 'allow_message_send', AsyncMock(return_value=True))
+    monkeypatch.setattr(conversations.event_bus, 'publish_to_user', AsyncMock())
+    sender, recipient = [Device(device_id=str(uuid4()), user_id=str(uuid4()), device_name='fixture',
+                               identity_public_key='public', status='approved') for _ in range(2)]
+    room = Conversation(id=str(uuid4()), type='direct', status='accepted')
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+            for device in (sender, recipient):
+                db.add(User(id=device.user_id, username=device.user_id, password_hash='unused'))
+                db.add(device)
+                db.add(ConversationMember(conversation_id=room.id, user_id=device.user_id))
+            db.add(room)
+            await db.commit()
+            actor = await db.get(User, sender.user_id), sender
+            def envelope(kind):
+                return schemas.SendMessageRequest(logical_message_id=str(uuid4()), recipient_device_id=recipient.device_id,
+                    message_type=kind, encrypted_file_id=str(uuid4()) if kind=='secret_file' else None,
+                    ciphertext='opaque', nonce='A'*16, ratchet_session_id='test-secret-message', message_number=1)
+            for kind in ('secret_text', 'secret_file'):
+                with pytest.raises(HTTPException) as blocked:
+                    await conversations.send_message(room.id, envelope(kind), actor, db)
+                assert blocked.value.status_code == 403
+            sender.secret_gate_public_key, sender.secret_gate_key_signature = 'public', 'signature'
+            with pytest.raises(HTTPException) as missing_board:
+                await conversations.send_message(room.id, envelope('secret_text'), actor, db)
+            assert missing_board.value.status_code == 403
+            sender.arduino_pin_key_wrapped = 'fixture'
+            await db.flush()
+            with pytest.raises(HTTPException) as missing_peer_gate:
+                await conversations.send_message(room.id, envelope('secret_text'), actor, db)
+            assert missing_peer_gate.value.status_code == 412
+            assert await db.scalar(select(func.count()).select_from(Message)) == 0
+            recipient.secret_gate_public_key, recipient.secret_gate_key_signature = 'public', 'signature'
+            await db.flush()
+            sent = await conversations.send_message(room.id, envelope('secret_text'), actor, db)
+            assert sent.message_type == 'secret_text'
+    finally:
+        await engine.dispose()

@@ -51,7 +51,7 @@ def message_response(m:Message,created_at:datetime|None=None)->schemas.MessageRe
         created_at=utc_iso(created_at or m.created_at))
 
 async def persist_message(db:AsyncSession,*,conversation_id:str,sender_user_id:str,sender_device_id:str,body:schemas.SendMessageRequest,sent_at:datetime)->tuple[Message,str,bool]:
-    _,recipient_user_id=await recipient_for_message(db,conversation_id,sender_user_id,sender_device_id,body.recipient_device_id)
+    recipient,recipient_user_id=await recipient_for_message(db,conversation_id,sender_user_id,sender_device_id,body.recipient_device_id)
     if body.message_number is not None:
         duplicate=(await db.execute(select(Message).where(Message.conversation_id==conversation_id,Message.sender_device_id==sender_device_id,
             Message.recipient_device_id==body.recipient_device_id,Message.ratchet_session_id==body.ratchet_session_id,Message.message_number==body.message_number).limit(1))).scalar_one_or_none()
@@ -60,6 +60,10 @@ async def persist_message(db:AsyncSession,*,conversation_id:str,sender_user_id:s
                 duplicate.message_type==body.message_type and duplicate.ephemeral_public_key==body.ephemeral_public_key and duplicate.one_time_prekey_id==body.one_time_prekey_id)
             if not same: raise HTTPException(409,'Ratchet message number conflicts with different ciphertext')
             return duplicate,recipient_user_id,False
+    if body.message_type in {'secret_text', 'secret_file'} and not (
+        recipient.secret_gate_public_key and recipient.secret_gate_key_signature
+    ):
+        raise HTTPException(412, 'Recipient device has not set up secret chat')
     if body.one_time_prekey_id is not None:
         lease=(await db.execute(select(PreKeyClaimLease).where(
             PreKeyClaimLease.requester_device_id==sender_device_id,
@@ -319,6 +323,13 @@ async def send_message_batch(conversation_id:str,body:schemas.SendMessageBatchRe
     require_control_plane();user,device=current
     access=await require_send_access(db,conversation_id,user.id)
     if not await allow_message_send(device.device_id):raise HTTPException(429,'Too many messages; try again later')
+    if body.messages[0].message_type in {'secret_text', 'secret_file'}:
+        if not device.secret_gate_public_key or not device.secret_gate_key_signature:
+            raise HTTPException(403, 'Register an Arduino and unlock secret chat on this device first')
+        board = select(Device.device_id).where(Device.user_id == user.id, Device.status == 'approved',
+            Device.revoked_at.is_(None), Device.arduino_pin_key_wrapped.is_not(None)).exists()
+        if not await db.scalar(select(board)):
+            raise HTTPException(403, 'An active Arduino is required for secret chat')
     await prepare_encrypted_file(db,conversation_id,device.device_id,body.messages[0].encrypted_file_id)
     stored=[];recipients=[];created=[]
     sent_at=await send_timestamp(db,conversation_id,device.device_id,body.messages[0].logical_message_id)

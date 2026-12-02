@@ -11,13 +11,13 @@ import {
   createDeviceChallenge, listConversations, searchUsers, openDirect, acceptConversation, rejectConversation, getMessages, getUserKeys,
   updateConversationSettings,
   claimDevicePreKey, uploadPreKeys, sendMessageBatch, messageDeliveryStatus, websocketUrl, uploadEncryptedFile, discardEncryptedFile, registerSecretGate,
-  downloadEncryptedFile, getPendingDeviceStatus, approveDevice, revokeDevice, revokeAllOtherDevices,
-  createArduinoChallenge, getArduinoBootstrapProvisioning, verifyArduinoChallenge,
+  downloadEncryptedFile, getDeviceStatus, getEnrollmentStatus, firstEnrollmentChallenge, startFirstEnrollment, rebindArduino,
+  createArduinoChallenge, verifyArduinoChallenge,
   startArduinoPinProvisioning, commitArduinoPinProvisioning,
   getAdminStatus, getProfile,
-  onUnauthorized, RequestTimeoutError, HttpResponseError,
+  onUnauthorized, RequestTimeoutError, HttpResponseError, DeviceProofRequiredError,
 } from "./api";
-import type { DeviceEnvelope } from "./api";
+import type { DeviceEnvelope, EnrollmentMode } from "./api";
 import { AdminPanel } from "./AdminPanel";
 import { ProfilePanel } from "./ProfilePanel";
 import { PeerProfileDialog } from "./PeerProfileDialog";
@@ -30,7 +30,7 @@ import { ServerChannelList, WorkspaceRail } from "./CommunityWorkspace";
 import { workspaceServers } from "./workspace-servers";
 import { communityAuthors } from "./community-authors";
 import { CallPanel } from "./CallPanel";
-import { selectWebArduinoPort, webArduinoChallenge } from "./web-arduino";
+import { ensureWebArduinoPort, selectWebArduinoPort, webArduinoChallenge } from "./web-arduino";
 import { createSecretPayload, ensureSecretGate, hasSecretGate, openSecretGate, openSecretPayload } from "./secret-gate";
 import { coversParticipants, otherParticipants, verifiedSyncDevices, verifiedReceivingDevice } from "./device-sync";
 import {
@@ -38,9 +38,9 @@ import {
   hasRatchetSession, retireOutboundRatchetSession, encryptTextWithRatchet, decryptTextWithRatchet, decryptOwnSentRatchet,
   consumeLocalOneTimePrekey, encryptFileBytes, decryptFileBytes, bytesToBase64,
   arduinoChallenge, arduinoEnrollPin, arduinoFirmwareAvailable, listArduinoPorts, provisionLocalArduino, upgradeLocalArduinoKeypad, signDeviceProof, signSecretGate, verifySecretGate,
-  isTauriRuntime, lockCryptoProfile, unlockCryptoProfile, clearServerDeviceBinding,
+  isTauriRuntime, lockCryptoProfile, unlockCryptoProfile,
 } from "./crypto";
-import type { ArduinoKeypadConfig, ArduinoPortInfo } from "./crypto";
+import type { ArduinoKeypadConfig } from "./crypto";
 import type { ChatMessage, Conversation, DeviceKey, FileMessageEnvelope, PeerIdentityStatus, Profile, Session, UserPublic, WireMessage } from "./types";
 import { clearDraft, loadDraft, loadDraftReply, loadLastConversation, saveDraft, saveDraftReply, saveLastConversation } from "./ux-storage";
 import { checkCompatibility } from "./compatibility";
@@ -258,7 +258,14 @@ function App(){
   useEffect(()=>{if(!notice)return;const timer=window.setTimeout(()=>setNotice(current=>current===notice?"":current),6000);return()=>window.clearTimeout(timer)},[notice]);
   useEffect(()=>{let active=true;void checkCompatibility().then(result=>{if(active)setCompatibility(result)});return()=>{active=false}},[]);
   useEffect(()=>{const viewport=window.visualViewport;let frame=0;const apply=()=>{frame=0;document.documentElement.style.setProperty("--akfes-viewport-height",`${Math.round(viewport?.height??window.innerHeight)}px`)};const schedule=()=>{if(!frame)frame=requestAnimationFrame(apply)};apply();viewport?.addEventListener("resize",schedule);viewport?.addEventListener("scroll",schedule);window.addEventListener("resize",schedule);window.addEventListener("orientationchange",schedule);return()=>{if(frame)cancelAnimationFrame(frame);viewport?.removeEventListener("resize",schedule);viewport?.removeEventListener("scroll",schedule);window.removeEventListener("resize",schedule);window.removeEventListener("orientationchange",schedule);document.documentElement.style.removeProperty("--akfes-viewport-height")}},[]);
-  const [approvalRequired,setApprovalRequired]=useState(false);const [bootstrapRequired,setBootstrapRequired]=useState(false);const [arduinoSetupRequired,setArduinoSetupRequired]=useState(false);
+  const [arduinoSetupRequired,setArduinoSetupRequired]=useState(false);
+  const [approvalPolicy, setApprovalPolicy] = useState(false);
+  const [pendingLogin, setPendingLogin] = useState<{session: Session; code: string} | null>(null);
+  const [registerBoardNow, setRegisterBoardNow] = useState(false);
+  const [enrollmentMode, setEnrollmentMode] = useState<EnrollmentMode | null>(null);
+  const [enrollmentRevision, setEnrollmentRevision] = useState(0);
+  const [boardPassword, setBoardPassword] = useState("");
+  const setupOperation = useRef(false);
   const [conversations,setConversations]=useState<Conversation[]>([]);const [selected,setSelected]=useState<Conversation|null>(null);
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const lastServerChannels = useRef(new Map<string, string>());
@@ -314,13 +321,16 @@ function App(){
   const [wsState,setWsState]=useState<"offline"|"connecting"|"online">("offline");
   const [wsRetryNonce,setWsRetryNonce]=useState(0);const [showJumpToLatest,setShowJumpToLatest]=useState(false);
   const [syncVersion,setSyncVersion]=useState(0);const [showDevices,setShowDevices]=useState(false);
-  const [arduinoPort,setArduinoPort]=useState("");const [arduinoPorts,setArduinoPorts]=useState<ArduinoPortInfo[]>([]);const [arduinoDetecting,setArduinoDetecting]=useState(false);const [arduinoBusy,setArduinoBusy]=useState(false);const [arduinoStatus,setArduinoStatus]=useState("미인증");
+  const [arduinoPort,setArduinoPort]=useState("");const [arduinoDetecting,setArduinoDetecting]=useState(false);const [arduinoBusy,setArduinoBusy]=useState(false);const [arduinoStatus,setArduinoStatus]=useState("미인증");
   const [keypadColumns,setKeypadColumns]=useState<3|4>(()=>loadKeypadPreferences().columns);const [keypadRowPins,setKeypadRowPins]=useState(()=>loadKeypadPreferences().rowPins);const [keypadColumnPins,setKeypadColumnPins]=useState(()=>loadKeypadPreferences().columnPins);
   const [keypadKeymap,setKeypadKeymap]=useState(()=>loadKeypadPreferences().keymap);const [keypadClearKey,setKeypadClearKey]=useState(()=>loadKeypadPreferences().clearKey);const [keypadConfirmKey,setKeypadConfirmKey]=useState(()=>loadKeypadPreferences().confirmKey);
-  const [revokedBindingDetected,setRevokedBindingDetected]=useState(false);
-  const [approvalCode,setApprovalCode]=useState("");
-  const [trustedApproval, setTrustedApproval] = useState(false);
   const [showArduino,setShowArduino]=useState(false);
+  const boardDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = boardDialog.current;
+    if (showArduino && dialog && !dialog.open) dialog.showModal();
+    return () => dialog?.close();
+  }, [showArduino]);
   const [firmwareAvailable, setFirmwareAvailable] = useState<boolean | null>(null);
   const [showPeerSecurity,setShowPeerSecurity]=useState(false);
   const [securityViewMode,setSecurityViewMode]=useState<"general"|"security">(()=>localStorage.getItem("akfes.protection.view")==="security"?"security":"general");
@@ -338,7 +348,6 @@ function App(){
     setPassword("");
     setShowPassword(false);
     setInviteCode(localDesktop.inviteCode);
-    setRevokedBindingDetected(false);
     socialBusy.current=false;
     selectedId.current = null;
     selectedRequestRef.current += 1;
@@ -370,11 +379,10 @@ function App(){
     setUserSearchState("idle");
     setShowMessageSearch(false);
     setMessageSearch("");
-    setApprovalRequired(false);
-    setBootstrapRequired(false);
+    setApprovalPolicy(false); setPendingLogin(null); setRegisterBoardNow(false);
+    setBoardPassword("");
+    setEnrollmentMode(null);
     setArduinoSetupRequired(false);
-    setApprovalCode("");
-    setTrustedApproval(false);
     setShowMainMenu(false);
     setShowChatMenu(false);
     setShowDevices(false);
@@ -392,28 +400,26 @@ function App(){
     setNotice(message);
   }, [setSession, localDesktop.inviteCode]);
   const expireSession = useCallback((token: string) => {
-    if (activeSession.current?.token === token) endSession(approvalRequired
-      ? "장치 승인 상태를 확인하려면 다시 로그인하세요."
-      : "세션이 만료되었거나 폐기되었습니다. 다시 로그인하세요.");
-  }, [endSession, approvalRequired]);
+    if (activeSession.current?.token === token) endSession("세션이 만료되었거나 폐기되었습니다. 다시 로그인하세요.");
+  }, [endSession]);
   useEffect(() => onUnauthorized(expireSession), [expireSession]);
   useEffect(()=>{
-    if(!session||approvalRequired){setPrivacyPreferences({share_typing_indicators:true});return}
+    if(!session){setPrivacyPreferences({share_typing_indicators:true});return}
     let active=true;
     const apply=(profile:Profile)=>{if(active)setPrivacyPreferences({share_typing_indicators:profile.share_typing_indicators})};
     void getProfile(session).then(apply).catch(()=>{});
     const onUpdate=(event:Event)=>{const profile=(event as CustomEvent<Profile>).detail;if(profile)apply(profile)};
     window.addEventListener("akfes:profile-updated",onUpdate);
     return()=>{active=false;window.removeEventListener("akfes:profile-updated",onUpdate)};
-  },[session?.userId,session?.deviceId,approvalRequired]);
+  },[session?.userId,session?.deviceId]);
   useEffect(()=>{
-    if(!session||approvalRequired)return;
+    if(!session)return;
     let stopped=false;let timer:number|undefined;
     const schedule=(delay:number)=>{if(!stopped)timer=window.setTimeout(renew,delay)};
-    const renew=async()=>{try{const payload=await refreshSession(session);if(stopped)return;if(activeSession.current?.token!==session.token||payload.user_id!==session.userId||payload.device_id!==session.deviceId)return;setSession({...session,token:payload.session_token});setArduinoSetupRequired(Boolean(payload.arduino_setup_required))}catch(e){if(stopped)return;const expires=accessTokenExpiryMs(session.token);if(expires&&expires>Date.now()+90_000){setNotice(`세션 갱신을 잠시 후 다시 시도합니다: ${String(e)}`);schedule(60_000)}}};
+    const renew=async()=>{try{const payload=await refreshSession(session);if(stopped)return;if(activeSession.current?.token!==session.token||payload.user_id!==session.userId||payload.device_id!==session.deviceId)return;setSession({...session,token:payload.session_token});setArduinoSetupRequired(Boolean(payload.arduino_setup_required));setApprovalPolicy(payload.arduino_device_approval === true)}catch(e){if(stopped)return;const expires=accessTokenExpiryMs(session.token);if(expires&&expires>Date.now()+90_000){setNotice(`세션 갱신을 잠시 후 다시 시도합니다: ${String(e)}`);schedule(60_000)}}};
     const expires=accessTokenExpiryMs(session.token);schedule(expires?Math.max(30_000,expires-Date.now()-5*60_000):10*60_000);
     return()=>{stopped=true;if(timer)clearTimeout(timer)};
-  },[session,approvalRequired,setSession]);
+  },[session,setSession]);
   const [verificationBusy,setVerificationBusy]=useState(false);
   useEffect(()=>{selectedRequestRef.current+=1;olderRequest.current=null;historyPaged.current=false;setLoadingOlderMessages(false);setKeyConversationId(null);setPeerKeys([]);setOwnKeys([]);setPeerTrust({});setPeerKeyOwners({});setPeerLoadState("idle");setPeerLoadError("");setMessages([]);setMessagesHasMore(false);setVerification(null);setShowPeerSecurity(false);setShowComposerOptions(false);setSecretAccessUntil(0);setSecretGatePrivate("");setSecretPreview(p=>{if(p)URL.revokeObjectURL(p.url);return null})},[selected?.conversation_id,session?.deviceId]);
   const [showProfile,setShowProfile]=useState(false);
@@ -427,6 +433,10 @@ function App(){
   const [showSocial,setShowSocial]=useState(false);
 
   useAndroidBack(() => {
+    if (pendingLogin) {
+      if (!busy) leavePending("계정 비밀번호를 입력해 다시 로그인하세요.");
+      return true;
+    }
     if (document.querySelector(".call-overlay")) return true;
     if (verification) {
       if (!verificationBusy) setVerification(null);
@@ -441,7 +451,12 @@ function App(){
       else if (!socialBusy.current) setShowSocial(false);
       return true;
     }
-    if (showDevices) { setShowDevices(false); return true; }
+    if (showArduino) { if (!arduinoBusy) setShowArduino(false); return true; }
+    if (showDevices) {
+      const dialog = document.querySelector<HTMLDialogElement>(".trusted-device-dialog[open]");
+      dialog?.dispatchEvent(new Event("cancel", {cancelable: true}));
+      return true;
+    }
     if (adminMode) { history.replaceState(null, "", "/"); setAdminMode(false); return true; }
     if (showMainMenu || showChatMenu) { setShowMainMenu(false); setShowChatMenu(false); return true; }
     if (showMessageSearch) { closeMessageSearch(); return true; }
@@ -451,17 +466,26 @@ function App(){
     return false;
   });
 
-  const refreshArduinoPorts=useCallback(async()=>{setArduinoDetecting(true);try{const found=await listArduinoPorts();const supported=found.filter(item=>item.supported);setArduinoPorts(found);setArduinoPort(current=>supported.some(item=>item.port===current)?current:(supported.length===1?supported[0].port:""));if(found.length===0)setArduinoStatus("연결된 Arduino를 찾지 못했습니다.");else if(supported.length===0)setArduinoStatus("자동 업로드를 지원하는 Arduino를 찾지 못했습니다.");else if(supported.length===1)setArduinoStatus(`${supported[0].label} 자동 선택`);else setArduinoStatus("지원되는 Arduino가 여러 대입니다. 다른 Arduino를 분리한 뒤 다시 찾으세요.")}catch(e){setArduinoStatus(`Arduino 검색 실패: ${String(e)}`)}finally{setArduinoDetecting(false)}},[]);
+  const refreshArduinoPorts=useCallback(async()=>{setArduinoDetecting(true);try{const found=await listArduinoPorts();const supported=found.filter(item=>item.supported);setArduinoPort(current=>supported.some(item=>item.port===current)?current:(supported.length===1?supported[0].port:""));if(found.length===0)setArduinoStatus("연결된 Arduino를 찾지 못했습니다.");else if(supported.length===0)setArduinoStatus("자동 업로드를 지원하는 Arduino를 찾지 못했습니다.");else if(supported.length===1)setArduinoStatus(`${supported[0].label} 자동 선택`);else setArduinoStatus("지원되는 Arduino가 여러 대입니다. 다른 Arduino를 분리한 뒤 다시 찾으세요.")}catch(e){setArduinoStatus(`Arduino 검색 실패: ${String(e)}`)}finally{setArduinoDetecting(false)}},[]);
   useEffect(() => {
-    if (!desktop || !(showArduino || (approvalRequired && bootstrapRequired))) return;
+    if (!showArduino) { setBoardPassword(""); setEnrollmentMode(null); return; }
+    if (!session) return;
     let active = true;
-    arduinoFirmwareAvailable().then(
-      available => { if (active) setFirmwareAvailable(available); },
-      () => { if (active) setFirmwareAvailable(false); },
-    );
+    setEnrollmentMode(null);
+    getEnrollmentStatus(session).then(result => {
+      if (active) {
+        setEnrollmentMode(result.mode);
+        setArduinoSetupRequired(result.mode !== "configured");
+      }
+    }).catch(() => { if (active) setArduinoStatus("등록 상태를 확인하지 못했습니다. 다시 확인해 주세요."); });
+    if (desktop) {
+      arduinoFirmwareAvailable().then(
+        available => { if (active) setFirmwareAvailable(available); },
+        () => { if (active) setFirmwareAvailable(false); },
+      );
+    }
     return () => { active = false; };
-  }, [desktop, showArduino, approvalRequired, bootstrapRequired]);
-  useEffect(()=>{if(desktop && approvalRequired && bootstrapRequired)void refreshArduinoPorts()},[desktop,approvalRequired,bootstrapRequired,refreshArduinoPorts]);
+  }, [desktop, showArduino, session?.token, enrollmentRevision]);
   useEffect(()=>{if(!secretAccessUntil)return;const remaining=Math.max(0,secretAccessUntil-Date.now());const timer=window.setTimeout(()=>{setSecretAccessUntil(0);setSecretGatePrivate("");setMessages(current=>current.map(m=>m.message_type==="secret_text"||m.message_type==="secret_file"?{...m,plaintext:"비밀 내용 · Arduino PIN 승인 후 열기",secretLocked:true,fileEnvelope:undefined}:m));setSecretPreview(p=>{if(p)URL.revokeObjectURL(p.url);return null});setNotice("비밀 내용 열람 시간이 만료되었습니다.")},remaining);return()=>clearTimeout(timer)},[secretAccessUntil]);
   useEffect(()=>{
     if(!secretAccessUntil&&!secretPreview)return;
@@ -481,7 +505,7 @@ function App(){
   },[secretAccessUntil,secretPreview]);
   useEffect(()=>{try{localStorage.setItem("akfes.keypad.preferences.v1",JSON.stringify({columns:keypadColumns,rowPins:keypadRowPins,columnPins:keypadColumnPins,keymap:keypadKeymap,clearKey:keypadClearKey,confirmKey:keypadConfirmKey}))}catch{}},[keypadColumns,keypadRowPins,keypadColumnPins,keypadKeymap,keypadClearKey,keypadConfirmKey]);
   useEffect(() => {
-    if (!session || approvalRequired) { setAdminAccess(null); return; }
+    if (!session) { setAdminAccess(null); return; }
     const controller = new AbortController();
     const setAccess = (state: "allowed" | "denied" | "unavailable") => {
       if (controller.signal.aborted) return;
@@ -492,7 +516,7 @@ function App(){
       setAccess(error instanceof HttpResponseError && error.status === 403 ? "denied" : "unavailable");
     });
     return () => controller.abort();
-  }, [session, approvalRequired, adminCheckRevision]);
+  }, [session, adminCheckRevision]);
 
   const securePeerKeys=useMemo(()=>peerKeys.filter(k=>Boolean(k.device_public_key&&k.device_key_signature&&k.signed_prekey)),[peerKeys]);
   const keysMatchConversation = selected !== null && selected.conversation_id === keyConversationId;
@@ -731,9 +755,9 @@ function App(){
   }, [contactHandle, contactIntent, changeSearch, chooseConversation, clearContactLink]);
 
   useEffect(() => {
-    if (contactKind === "contact" && session && !approvalRequired && !adminMode
+    if (contactKind === "contact" && session && !adminMode
         && !contactIntent?.openedWhileSignedIn && !selectedId.current) showContactSearch(false);
-  }, [contactKind, contactIntent, session, approvalRequired, adminMode, showContactSearch]);
+  }, [contactKind, contactIntent, session, adminMode, showContactSearch]);
 
   const discardRoomDrafts = useCallback((userId: string, removed: Set<string>) => {
     if (!removed.size) return;
@@ -751,7 +775,7 @@ function App(){
   }, []);
 
   const refreshConversations = useCallback(async () => {
-    if (!session || approvalRequired || activeSession.current?.token !== session.token) return;
+    if (!session || activeSession.current?.token !== session.token) return;
     const requestId = ++listRequest.current;
     const isCurrent = () => requestId === listRequest.current && activeSession.current?.token === session.token;
     try {
@@ -786,7 +810,7 @@ function App(){
         setNotice(`대화 목록 오류: ${friendlyError(error)}`);
       }
     }
-  }, [session, approvalRequired, chooseConversation, discardRoomDrafts]);
+  }, [session, chooseConversation, discardRoomDrafts]);
   useEffect(()=>{void refreshConversations()},[refreshConversations]);
 
   const decryptWireMessages=useCallback(async(wire:WireMessage[],conversationId:string,s:Session,keys:DeviceKey[],own:DeviceKey[],trust:Record<string,PeerIdentityStatus>,starts:WireMessage[]=[])=>{
@@ -832,7 +856,7 @@ function App(){
   const historyParticipants = useMemo(() => JSON.stringify(remoteUsers.map(member => [member.user_id, member.username])), [remoteUsers]);
   useEffect(() => {
     const requestId=++selectedRequestRef.current;
-    if(!session||!historyRoomId||approvalRequired)return;
+    if(!session||!historyRoomId)return;
     if(!conversationAccepted){setKeyConversationId(null);setPeerKeys([]);setOwnKeys([]);setPeerTrust({});setMessages([]);setPeerLoadState("idle");return}
     const conversationId=historyRoomId;
     setPeerLoadState("loading");
@@ -862,7 +886,7 @@ function App(){
       }catch(e){if(requestId===selectedRequestRef.current){const message=String(e);setPeerLoadState("error");setPeerLoadError(message);setNotice(`대화 보안 동기화 실패: ${message}`)}}
     }
     void loadSelected(session);
-  },[session,historyRoomId,conversationAccepted,historyParticipants,approvalRequired,decryptWireMessages,syncVersion]);
+  },[session,historyRoomId,conversationAccepted,historyParticipants,decryptWireMessages,syncVersion]);
   async function loadOlderMessages(){
     const conversationId = selected?.conversation_id;
     const before = messages.find(message => message.conversation_id === conversationId)?.message_id;
@@ -888,14 +912,14 @@ function App(){
       }
     }
   }
-  const readingConversation = conversationAccepted && Boolean(selected?.unread_count) && !approvalRequired
+  const readingConversation = conversationAccepted && Boolean(selected?.unread_count)
     && !adminMode && !showMessageSearch && !messageSearch && !showPeerSecurity && !verification
     && !showDevices && !showArduino && !showProfile && !showSocial && !peerProfileId && !secretPreview;
   useVisibleRead(messageListRef, session, selected?.conversation_id, readingConversation,
     selected?.supports_read_marker === true, visibleMessages, refreshConversations);
 
   useEffect(()=>{
-    if(!session||approvalRequired)return;let socket:WebSocket|null=null;let retry:number|undefined;let heartbeat:number|undefined;let stopped=false;let attempt=0;
+    if(!session)return;let socket:WebSocket|null=null;let retry:number|undefined;let heartbeat:number|undefined;let stopped=false;let attempt=0;
     const pendingRooms = new Set<string>();
     let syncAllRooms = false;
     const scheduleMessageSync = (conversationId?: string) => {
@@ -929,7 +953,7 @@ function App(){
       connection.onclose=e=>{if(stopped||wsRef.current!==connection)return;if(heartbeat)clearInterval(heartbeat);wsRef.current=null;typingSentRef.current=null;setPeerTypingConversation(null);setWsState("offline");if(e.code===4001||e.code===4003){expireSession(session.token);return}if(e.code===1008||e.code===1009){setNotice(`실시간 연결 설정 오류: ${e.reason||e.code}`);return}attempt=Math.min(attempt+1,6);retry=window.setTimeout(connect,Math.min(30000,1000*2**attempt))};connection.onerror=()=>{if(!stopped&&connection.readyState!==WebSocket.CLOSED)connection.close()};
     };
     connect();return()=>{stopped=true;if(retry)clearTimeout(retry);if(heartbeat)clearInterval(heartbeat);if(messageSyncTimerRef.current){clearTimeout(messageSyncTimerRef.current);messageSyncTimerRef.current=undefined}if(peerTypingTimerRef.current)clearTimeout(peerTypingTimerRef.current);if(wsRef.current===socket)wsRef.current=null;socket?.close()};
-  },[session,approvalRequired,refreshConversations,wsRetryNonce,expireSession]);
+  },[session,refreshConversations,wsRetryNonce,expireSession]);
   useEffect(()=>{const socket=wsRef.current;if(wsState!=="online"||!socket)return;const forward=(event:MessageEvent)=>{try{const detail=JSON.parse(String(event.data));if(typeof detail?.type==="string"&&detail.type.startsWith("call_"))window.dispatchEvent(new CustomEvent("akfes:call-signal",{detail}))}catch{}};socket.addEventListener("message",forward);return()=>socket.removeEventListener("message",forward)},[wsState,session?.deviceId]);
   useEffect(()=>{
     const conversationId=selected?.conversation_id??null;
@@ -943,10 +967,10 @@ function App(){
     return()=>{if(typingStopTimerRef.current)clearTimeout(typingStopTimerRef.current)};
   },[draft,selected?.conversation_id,busy,wsState,privacyPreferences.share_typing_indicators]);
   useEffect(()=>{
-    if(!session||approvalRequired||wsState==="online")return;
+    if(!session||wsState==="online")return;
     const poll=window.setInterval(()=>{void refreshConversations();if(selected)setSyncVersion(v=>v+1)},15000);
     return()=>clearInterval(poll);
-  },[session,approvalRequired,wsState,selected?.conversation_id,refreshConversations]);
+  },[session,wsState,selected?.conversation_id,refreshConversations]);
 
   function switchAuthMode(mode: "login" | "register") {
     setAuthMode(mode);
@@ -981,7 +1005,7 @@ function App(){
         return;
       }
     }
-    if(androidConnection.enabled&&androidConnection.status!=="ready"){void androidConnection.check();return}setBusy(true);setRevokedBindingDetected(false);try{
+    if(androidConnection.enabled&&androidConnection.status!=="ready"){void androidConnection.check();return}setBusy(true);try{
     await pendingLogout.current;
     if(!productionApiConfigured())throw new Error("Production VITE_AKFES_API_BASE가 설정되지 않았습니다.");if(apiIsConfigurable())setApiBase(serverUrl);
     const normalizedUsername=username.trim().toLowerCase();
@@ -991,19 +1015,41 @@ function App(){
     if(authMode==="register"){
       payload=await register({username:normalizedUsername,password,invite_code:inviteCode.trim(),device_name:deviceName,identity_public_key:identity.identityPublicKey,device_public_key:identity.devicePublicKey,device_key_signature:identity.deviceKeySignature});
     }else{
-      let proof:Record<string,unknown>={};if(identity.serverDeviceId){const c=await createDeviceChallenge(normalizedUsername,identity.serverDeviceId);proof={device_id:identity.serverDeviceId,device_challenge_id:c.challenge_id,device_proof_b64:await signDeviceProof(normalizedUsername,c.challenge_id,c.nonce,identity.serverDeviceId)}}
-      payload=await login({username:normalizedUsername,password,device_name:deviceName,identity_public_key:identity.identityPublicKey,device_public_key:identity.devicePublicKey,device_key_signature:identity.deviceKeySignature,...proof});
-    }
-    const next=sessionFromAuth(payload);await bindServerDevice(normalizedUsername,payload.device_id);saveLastUsername(payload.username,rememberUsername);setUsername(payload.username);setSession(next);setPassword("");setApprovalRequired(Boolean(payload.requires_approval));setBootstrapRequired(Boolean(payload.bootstrap_required));setArduinoSetupRequired(Boolean(payload.arduino_setup_required));setApprovalCode(payload.approval_code??"");setTrustedApproval(payload.trusted_approval_available === true);
-    if(!payload.requires_approval){
-      const completed = authMode === "register" ? "계정을 만들었습니다." : "로그인했습니다.";
+      const credentials = {username: normalizedUsername, password, device_name: deviceName, identity_public_key: identity.identityPublicKey,
+        device_public_key: identity.devicePublicKey, device_key_signature: identity.deviceKeySignature};
+      const proveAndLogin = async (id: string) => {
+        const challenge = await createDeviceChallenge(normalizedUsername, id);
+        const proof = await signDeviceProof(normalizedUsername, challenge.challenge_id, challenge.nonce, id);
+        return login({...credentials, device_id: id, device_challenge_id: challenge.challenge_id, device_proof_b64: proof});
+      };
       try {
-        await syncLocalPrekeys(next);
-        setNotice(completed);
-      } catch (error) {
-        setNotice(`${completed} 장치 키를 동기화하지 못했습니다. ${friendlyError(error)}`);
+        payload = identity.serverDeviceId ? await proveAndLogin(identity.serverDeviceId) : await login(credentials);
+      } catch (e) {
+        if (!(e instanceof DeviceProofRequiredError)) throw e;
+        payload = await proveAndLogin(e.deviceId);
       }
-    } else setNotice(payload.registration_resumed&&payload.bootstrap_required&&!isAndroidApp?"중단된 회원가입을 복구했습니다. Arduino PIN을 설정하고 첫 장치 승인을 완료하세요.":"이 장치는 승인 대기 중입니다.");
+    }
+
+    const next = sessionFromAuth(payload);
+    await bindServerDevice(normalizedUsername, payload.device_id);
+    saveLastUsername(payload.username, rememberUsername);
+    setUsername(payload.username); setPassword("");
+    if (payload.requires_approval) {
+      if (!payload.arduino_device_approval) throw new Error("서버의 이전 기기 승인 정책을 사용 중입니다. 서버를 업데이트한 뒤 다시 로그인하세요.");
+      setPendingLogin({session: next, code: payload.approval_code || ""}); setNotice("");
+      return;
+    }
+    setApprovalPolicy(payload.arduino_device_approval === true);
+    setSession(next);
+    setArduinoSetupRequired(payload.arduino_setup_required !== false);
+    if (registering && registerBoardNow && payload.arduino_setup_required !== false) setShowArduino(true);
+    const completed = registering ? "계정을 만들었습니다." : "로그인했습니다.";
+    try {
+      await syncLocalPrekeys(next);
+      setNotice(completed);
+    } catch (error) {
+      setNotice(`${completed} 장치 키를 동기화하지 못했습니다. ${friendlyError(error)}`);
+    }
   } catch (error) {
     const message = friendlyError(error);
     lockCryptoProfile();
@@ -1015,63 +1061,125 @@ function App(){
     } else if (authMode === "login" && (message === "Invalid credentials" || message.startsWith("웹 장치 키를 열 수 없습니다."))) {
       setNotice("아이디와 비밀번호를 확인한 뒤 다시 시도해 주세요.");
     } else if (message.includes("Device revoked")) {
-      setRevokedBindingDetected(true);
-      setNotice("이 기기의 이전 장치 연결이 폐기되었습니다. 아래 버튼으로 새 장치 등록을 준비하세요.");
+      setNotice("이 기기는 연결이 해제되어 로그인할 수 없습니다. 다른 기기에서 로그인하세요.");
     } else if (message.includes("Device proof service unavailable")) {
       setNotice("장치 재로그인 서비스를 사용할 수 없습니다. 로컬 서버를 최신 코드로 다시 시작하세요.");
     } else setNotice(`인증 실패: ${message}`);
   } finally { setBusy(false); }}
 
-  async function registerRevokedComputerAgain(){if(!username.trim()||!password){setNotice("사용자 이름과 비밀번호를 입력한 뒤 다시 시도하세요.");return}setBusy(true);try{await unlockCryptoProfile(username,password);await clearServerDeviceBinding(username);lockCryptoProfile();setRevokedBindingDetected(false);setNotice("이 PC의 폐기된 장치 연결을 해제했습니다. 이제 로그인을 누르면 새 승인 요청이 생성됩니다.")}catch(e){lockCryptoProfile();setNotice(`새 장치 등록 준비 실패: ${String(e)}`)}finally{setBusy(false)}}
-
   function applyKeypadPreset(columns:3|4){setKeypadColumns(columns);setKeypadRowPins("2,3,4,5");setKeypadColumnPins(columns===3?"6,7,8":"6,7,8,9");setKeypadKeymap(columns===3?"123456789*0#":"123A456B789C*0#D");setKeypadClearKey("*");setKeypadConfirmKey("#")}
   function currentKeypadConfig():ArduinoKeypadConfig{const parsePins=(value:string)=>value.split(",").map(v=>Number(v.trim())).filter(Number.isInteger);const rowPins=parsePins(keypadRowPins),columnPins=parsePins(keypadColumnPins);if(rowPins.length!==4||columnPins.length!==keypadColumns)throw new Error(`행 GPIO 4개와 열 GPIO ${keypadColumns}개를 쉼표로 입력하세요.`);if(new Set([...rowPins,...columnPins]).size!==rowPins.length+columnPins.length)throw new Error("행과 열 GPIO 번호는 서로 겹칠 수 없습니다.");if(keypadKeymap.length!==4*keypadColumns||new Set([...keypadKeymap]).size!==keypadKeymap.length)throw new Error(`키 배치는 서로 다른 ${4*keypadColumns}글자여야 합니다.`);if(!keypadKeymap.includes(keypadClearKey)||!keypadKeymap.includes(keypadConfirmKey)||keypadClearKey===keypadConfirmKey)throw new Error("지우기 키와 확인 키는 키 배치 안의 서로 다른 키여야 합니다.");return{columns:keypadColumns,rowPins,columnPins,keymap:keypadKeymap.toUpperCase(),clearKey:keypadClearKey.toUpperCase(),confirmKey:keypadConfirmKey.toUpperCase()}}
-  async function authArduino(action:string,selectedPort=arduinoPort.trim()){if(!session)throw new Error("먼저 로그인하세요.");const c=await createArduinoChallenge(session,action);if(c.pin_required)setNotice(desktop?`Arduino 키패드에서 PIN을 입력하고 ${keypadConfirmKey} 키로 확인하세요.`:"Arduino 키패드에서 PIN을 입력하고 Windows 앱에서 설정한 확인 키를 누르세요.");const response=desktop?await arduinoChallenge(selectedPort||await resolveArduinoPort(),c.nonce,c.pin_required):await webArduinoChallenge(c.nonce,c.pin_required);const r=await verifyArduinoChallenge(c.challenge_id,response,session,action);if(!r.verified)throw new Error("Arduino 인증 실패");setArduinoStatus("연결된 Arduino를 확인했습니다.");return r.grant_id}
+  async function authArduino(action: string, selectedPort = arduinoPort.trim(), actor = session) {
+    if (!actor) throw new Error("먼저 로그인하세요.");
+    const challenge = await createArduinoChallenge(actor, action);
+    if (!challenge.pin_required) throw new Error("키패드 PIN 확인이 필요합니다.");
+    setNotice("보드의 키패드에 PIN을 입력하고 확인 키를 누르세요.");
+    const proof = desktop ? await arduinoChallenge(selectedPort || await resolveArduinoPort(), challenge.nonce, true)
+      : await webArduinoChallenge(challenge.nonce, true);
+    const result = await verifyArduinoChallenge(challenge.challenge_id, proof, actor, action);
+    if (!result.verified) throw new Error("보드를 확인하지 못했습니다.");
+    setArduinoStatus("등록된 보드를 확인했습니다.");
+    return result.grant_id;
+  }
+  async function getManagementGrant(action: "device.approve" | "device.approval_policy") {
+    if (!desktop) await ensureWebArduinoPort();
+    return authArduino(action);
+  }
+  function leavePending(message: string) {
+    setPendingLogin(null); lockCryptoProfile(); setAuthMode("login"); setPassword(""); setNotice(message);
+  }
+  async function pendingAction(useBoard: boolean) {
+    if (!pendingLogin || busy) return;
+    setBusy(true); setNotice("");
+    try {
+      if (useBoard) {
+        if (!desktop) await ensureWebArduinoPort();
+        await authArduino("device.login", "", pendingLogin.session);
+        leavePending("이 기기를 확인했습니다. 비밀번호를 입력해 로그인하세요.");
+      } else {
+        const status = await getDeviceStatus(pendingLogin.session);
+        if (!status.requires_approval) leavePending("다시 로그인해 기기를 사용하세요.");
+        else { setPendingLogin({...pendingLogin, code: status.approval_code || ""}); setNotice("다른 기기에서 아래 코드를 확인해 주세요."); }
+      }
+    } catch (e) {
+      if (e instanceof HttpResponseError && e.status === 401) leavePending("확인 상태가 변경되었거나 세션이 만료됐습니다. 다시 로그인하세요.");
+      else setNotice(friendlyError(e));
+    } finally {setBusy(false);}
+  }
   async function secretGateResponse(){if(!session)throw new Error("먼저 로그인하세요.");const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(`AKFES-SECRET-GATE-v1:${session.deviceId}`));const nonce=Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,"0")).join("");if(!desktop)setNotice("Arduino 키패드에서 PIN을 입력하고 Windows 앱에서 설정한 확인 키를 누르세요.");return desktop?arduinoChallenge(await resolveArduinoPort(),nonce,true):webArduinoChallenge(nonce,true)}
-  async function unlockSecret(){if(!session)throw new Error("먼저 로그인하세요.");if(arduinoSetupRequired)throw new Error(desktop?"먼저 상단 Arduino 메뉴에서 비밀 기능용 키패드 PIN을 설정하세요.":"이 Arduino는 아직 설정되지 않았습니다. Windows 앱에서 키패드 PIN을 먼저 설정하세요.");const response=await secretGateResponse();const profile=`${apiBase()}|${session.username.trim().toLowerCase()}`;const mine=(await getUserKeys(session.userId,session)).find(x=>x.device_id===session.deviceId);if(mine?.secret_gate_public_key&&!hasSecretGate(profile,session.deviceId))throw new Error("서버에는 이 장치의 비밀 게이트가 있지만 로컬 복구 키가 없습니다. 기존 비밀 대화를 보존하려면 이전 브라우저/PC에서 열거나 백업을 복구하세요.");const publicKey=await ensureSecretGate(profile,session.deviceId,response);if(mine?.secret_gate_public_key&&mine.secret_gate_public_key!==publicKey)throw new Error("이 장치의 비밀키가 현재 Arduino PIN과 일치하지 않습니다. 장치를 폐기한 뒤 다시 등록하세요.");if(!mine?.secret_gate_public_key){const grant=await authArduino("secret.gate_register");await registerSecretGate(publicKey,await signSecretGate(session.username,session.deviceId,publicKey),grant,session)}setSecretGatePublic(publicKey);setSecretGatePrivate(await openSecretGate(profile,session.deviceId,response));setSecretAccessUntil(Date.now()+5*60*1000);setNotice("비밀 내용 열람이 5분 동안 허용됩니다.");setSyncVersion(v=>v+1);return publicKey}
-  async function resolveArduinoPort(){const found=await listArduinoPorts();const supported=found.filter(item=>item.supported);setArduinoPorts(found);const selectedPort=arduinoPort.trim();if(selectedPort&&supported.some(item=>item.port===selectedPort))return selectedPort;if(supported.length===1){setArduinoPort(supported[0].port);return supported[0].port}setArduinoPort("");if(supported.length===0)throw new Error("지원되는 Arduino를 USB로 연결한 뒤 다시 찾기를 누르세요.");throw new Error("지원되는 Arduino가 여러 대입니다. 사용할 기기 하나만 USB에 연결한 뒤 다시 찾으세요.")}
+  async function unlockSecret(){if(!session)throw new Error("먼저 로그인하세요.");if(arduinoSetupRequired)throw new Error("비밀채팅용 Arduino를 먼저 등록하세요.");const response=await secretGateResponse();const profile=`${apiBase()}|${session.username.trim().toLowerCase()}`;const mine=(await getUserKeys(session.userId,session)).find(x=>x.device_id===session.deviceId);if(mine?.secret_gate_public_key&&!hasSecretGate(profile,session.deviceId))throw new Error("서버에는 이 장치의 비밀 게이트가 있지만 로컬 복구 키가 없습니다. 기존 비밀 대화를 보존하려면 이전 브라우저/PC에서 열거나 백업을 복구하세요.");const publicKey=await ensureSecretGate(profile,session.deviceId,response);if(mine?.secret_gate_public_key&&mine.secret_gate_public_key!==publicKey)throw new Error("이 장치의 비밀키가 현재 Arduino PIN과 일치하지 않습니다. 장치를 폐기한 뒤 다시 등록하세요.");if(!mine?.secret_gate_public_key){const grant=await authArduino("secret.gate_register");await registerSecretGate(publicKey,await signSecretGate(session.username,session.deviceId,publicKey),grant,session)}setSecretGatePublic(publicKey);setSecretGatePrivate(await openSecretGate(profile,session.deviceId,response));setSecretAccessUntil(Date.now()+5*60*1000);setNotice("비밀 내용 열람이 5분 동안 허용됩니다.");setSyncVersion(v=>v+1);return publicKey}
+  async function resolveArduinoPort(){const found=await listArduinoPorts();const supported=found.filter(item=>item.supported);const selectedPort=arduinoPort.trim();if(selectedPort&&supported.some(item=>item.port===selectedPort))return selectedPort;if(supported.length===1){setArduinoPort(supported[0].port);return supported[0].port}setArduinoPort("");if(supported.length===0)throw new Error("지원되는 Arduino를 USB로 연결한 뒤 다시 찾기를 누르세요.");throw new Error("지원되는 Arduino가 여러 대입니다. 사용할 기기 하나만 USB에 연결한 뒤 다시 찾으세요.")}
   async function finishPhysicalPinSetup(selectedPort:string,setupId:string){setArduinoStatus(`키패드에서 새 PIN 입력 후 ${keypadConfirmKey}, 같은 PIN을 다시 입력 후 ${keypadConfirmKey} 키를 누르세요.`);setNotice("PIN은 앱이 아니라 Arduino 키패드에서 두 번 입력합니다.");let pinKey=await arduinoEnrollPin(selectedPort);try{if(!session)throw new Error("로그인 세션이 없습니다.");await commitArduinoPinProvisioning(session,setupId,pinKey)}finally{pinKey=""}}
   async function requireArduinoFirmware() {
     if (!await arduinoFirmwareAvailable()) throw new Error(FIRMWARE_SETUP_NOTICE);
   }
-  async function installBootstrapFirmware(selectedPort:string){if(!session)throw new Error("먼저 로그인하세요.");await requireArduinoFirmware();setNotice(`키패드 펌웨어 설정 중 · 장치 ID ${session.deviceId}`);const bootstrap=await getArduinoBootstrapProvisioning(session);if(bootstrap.device_id!==session.deviceId||!bootstrap.setup_id)throw new Error("서버에서 키패드 PIN 설정 단계를 만들지 못했습니다.");const provisioned=await provisionLocalArduino(session.username,session.deviceId,selectedPort,bootstrap.device_secret_hex,currentKeypadConfig());bootstrap.device_secret_hex="";if(!provisioned.firmwareVerified)throw new Error("업로드한 펌웨어를 검증하지 못했습니다.");await finishPhysicalPinSetup(selectedPort,bootstrap.setup_id);setArduinoStatus(`${provisioned.board} · ${provisioned.port} 키패드 PIN 설정 완료`);return provisioned}
-  async function bootstrap(){if(!session)return;setArduinoBusy(true);try{const selectedPort=await resolveArduinoPort();if(bootstrapRequired)await installBootstrapFirmware(selectedPort);const c=await createArduinoChallenge(session,"device.bootstrap");if(!c.pin_required)throw new Error("서버가 키패드 PIN 등록을 활성화하지 못했습니다.");setArduinoStatus(`첫 승인을 위해 키패드 PIN 입력 후 ${keypadConfirmKey} 키를 누르세요.`);const response=await arduinoChallenge(selectedPort,c.nonce,true);await verifyArduinoChallenge(c.challenge_id,response,session,"device.bootstrap");setNotice("첫 장치 승인 완료. 새 세션을 위해 다시 로그인하세요.");setSession(null);setApprovalRequired(false);setBootstrapRequired(false)}catch(e){setNotice(`첫 장치 승인 실패: ${String(e)}`)}finally{setArduinoBusy(false)}}
-  async function changeArduinoPin(){if(!session)return;setArduinoBusy(true);try{const selectedPort=await resolveArduinoPort();const firstSetup=arduinoSetupRequired;if(firstSetup){await installBootstrapFirmware(selectedPort);setArduinoSetupRequired(false)}else{await requireArduinoFirmware();const grant=await authArduino("arduino.pin_setup",selectedPort);const setup=await startArduinoPinProvisioning(session,grant);const provisioned=await provisionLocalArduino(session.username,session.deviceId,selectedPort,setup.device_secret_hex,currentKeypadConfig());setup.device_secret_hex="";if(!provisioned.firmwareVerified)throw new Error("새 키패드 펌웨어 검증에 실패했습니다.");await finishPhysicalPinSetup(selectedPort,setup.setup_id)}setArduinoStatus("새 Arduino 키패드 PIN 적용 완료");setNotice(firstSetup?"이 PC용 Arduino 키패드 설정을 완료했습니다.":"Arduino 키패드 PIN을 안전하게 변경했습니다.")}catch(e){setNotice(`Arduino PIN 설정 실패: ${String(e)}`)}finally{setArduinoBusy(false)}}
-  async function migrateLegacyKeypadFirmware(){if(!session)return;setArduinoBusy(true);try{const selectedPort=await resolveArduinoPort();setNotice("기존 장치 결속을 유지하면서 키패드 펌웨어로 전환 중입니다.");const result=await upgradeLocalArduinoKeypad(session.username,session.deviceId,selectedPort,currentKeypadConfig());if(!result.firmwareVerified)throw new Error("키패드 펌웨어 검증에 실패했습니다.");setNotice(`전환 완료 · 키패드에서 기존 PIN 입력 후 ${keypadConfirmKey} 키를 누르세요.`);await authArduino("device.approve",selectedPort);setArduinoStatus("기존 Arduino를 키패드 방식으로 전환하고 인증했습니다.");setNotice("키패드 펌웨어 전환 완료. 이제 PIN은 앱에 입력하지 않습니다.")}catch(e){setNotice(`기존 Arduino 키패드 전환 실패: ${String(e)}`)}finally{setArduinoBusy(false)}}
-  async function hardwareDeviceAction(action: "approve" | "revoke" | "revoke-all", deviceId?: string) {
-    if (!session) throw new Error("다시 로그인하세요.");
-    if (action === "revoke-all") {
-      await revokeAllOtherDevices(session, await authArduino("device.revoke_all"));
-      return;
+  async function changeArduinoPin() {
+    if (!session || setupOperation.current || !enrollmentMode) return;
+    const mode = enrollmentMode;
+    if (mode === "first" && !boardPassword) { setArduinoStatus("등록을 위해 계정 비밀번호를 입력하세요."); return; }
+    setupOperation.current = true;
+    setArduinoBusy(true);
+    setBoardPassword("");
+    const checkSession = () => {
+      if (activeSession.current?.token !== session.token) throw new Error("로그인이 변경되었습니다. 등록 상태를 다시 확인하세요.");
+    };
+    try {
+      if (mode === "rebind") {
+        if (!desktop) await ensureWebArduinoPort();
+        const result = await rebindArduino(session, await authArduino("arduino.pin_setup"));
+        checkSession();
+        if (result.device_id !== session.deviceId || result.status !== "configured") throw new Error("보드 연결 상태를 다시 확인하세요.");
+        setEnrollmentMode("configured"); setArduinoSetupRequired(false);
+        setArduinoStatus("기존 보드를 이 기기에 다시 연결했습니다.");
+        return;
+      }
+      await requireArduinoFirmware();
+      const port = await resolveArduinoPort();
+      let setup;
+      if (mode === "first") {
+        const challenge = await firstEnrollmentChallenge(session);
+        const proof = await signDeviceProof(session.username, challenge.challenge_id, challenge.nonce, session.deviceId);
+        checkSession();
+        setup = await startFirstEnrollment(session, boardPassword, challenge.challenge_id, proof);
+      } else {
+        const grant = await authArduino("arduino.pin_setup", port);
+        setup = await startArduinoPinProvisioning(session, grant);
+      }
+      try {
+        checkSession();
+        if (setup.device_id !== session.deviceId || !setup.setup_id) throw new Error("서버의 등록 기기 정보를 확인할 수 없습니다.");
+        setArduinoStatus("보드에 펌웨어를 설치하고 있습니다. USB 연결을 유지하세요.");
+        const board = await provisionLocalArduino(session.username, session.deviceId, port, setup.device_secret_hex, currentKeypadConfig());
+        if (!board.firmwareVerified) throw new Error("설치한 펌웨어를 확인하지 못했습니다.");
+      } finally { setup.device_secret_hex = ""; }
+      checkSession();
+      await finishPhysicalPinSetup(port, setup.setup_id);
+      checkSession();
+      setEnrollmentMode("configured"); setArduinoSetupRequired(false);
+      setArduinoStatus("등록이 완료되었습니다. 보드를 이용해 비밀채팅을 열 수 있습니다.");
+    } catch (e) {
+      if (activeSession.current?.token !== session.token) return;
+      if (e instanceof HttpResponseError && e.status === 409) setEnrollmentRevision(n => n + 1);
+      setArduinoStatus(e instanceof HttpResponseError && e.status === 403
+        ? "본인 확인에 실패했습니다. 계정 비밀번호와 현재 기기를 확인해 주세요." : friendlyError(e));
+    } finally { setupOperation.current = false; setArduinoBusy(false); }
+  }
+  function openArduino() {
+    setShowMainMenu(false); setArduinoStatus(""); setShowArduino(true);
+  }
+  async function openSecretChat() {
+    if (arduinoSetupRequired || (!desktop && !compatibility?.capabilities.webSerial) || isAndroidApp) {
+      openArduino(); return;
     }
-    if (!deviceId) throw new Error("장치를 선택하세요.");
-    const grant = await authArduino(action === "approve" ? "device.approve" : "device.revoke");
-    if (action === "approve") await approveDevice(deviceId, session, grant);
-    else await revokeDevice(deviceId, session, grant);
-  }
-  function backToLogin() {
-    lockCryptoProfile();
-    setSession(null);
-    setAuthMode("login");
-    setApprovalRequired(false);
-    setBootstrapRequired(false);
-    setTrustedApproval(false);
-    setApprovalCode("");
-    setNotice("");
-  }
-  async function refreshApprovalCode() {
-    if (!session || busy) return;
+    if (busy) return;
     setBusy(true);
     try {
-      const status = await getPendingDeviceStatus(session);
-      if (activeSession.current?.token !== session.token) return;
-      setApprovalCode(status.approval_code || "");
-      setTrustedApproval(status.trusted_approval_available === true);
-      setNotice("현재 확인 코드를 불러왔습니다.");
-    } catch {
-      if (activeSession.current?.token === session.token) setNotice("코드를 불러올 수 없습니다. 다시 로그인해 확인하세요.");
-    } finally { setBusy(false); }
+      if (!desktop) await ensureWebArduinoPort();
+      await unlockSecret();
+    } catch (e) { setNotice(friendlyError(e)); }
+    finally { setBusy(false); }
   }
+  async function migrateLegacyKeypadFirmware(){if(!session)return;setArduinoBusy(true);try{const selectedPort=await resolveArduinoPort();setNotice("기존 장치 결속을 유지하면서 키패드 펌웨어로 전환 중입니다.");const result=await upgradeLocalArduinoKeypad(session.username,session.deviceId,selectedPort,currentKeypadConfig());if(!result.firmwareVerified)throw new Error("키패드 펌웨어 검증에 실패했습니다.");setNotice(`전환 완료 · 키패드에서 기존 PIN 입력 후 ${keypadConfirmKey} 키를 누르세요.`);await authArduino("arduino.connect",selectedPort);setArduinoStatus("기존 Arduino를 키패드 방식으로 전환하고 인증했습니다.");setNotice("키패드 펌웨어 전환 완료. 이제 PIN은 앱에 입력하지 않습니다.")}catch(e){setNotice(`기존 Arduino 키패드 전환 실패: ${String(e)}`)}finally{setArduinoBusy(false)}}
   function performLogout() {
     const current = activeSession.current;
     if (current) {
@@ -1163,6 +1271,7 @@ function App(){
   function changeSecretSend(enabled: boolean) {
     if (selectedFile) changeSelectedFile(selectedFile, enabled);
     setSecretSend(enabled);
+    if (enabled && (arduinoSetupRequired || isAndroidApp || (!desktop && !compatibility?.capabilities.webSerial))) openArduino();
     if (enabled && session && selectedId.current) {
       changeDraftReply(null);
       clearDraft(session.userId, selectedId.current);
@@ -1396,6 +1505,7 @@ function App(){
     try {
       if (!conversationAccepted || !peerKeysStable) throw new Error("상대 장치와 전송 준비 상태를 다시 확인하세요.");
       if (secretSend && !allPeerDevicesVerified) throw new Error("비밀 메시지는 상대 장치 안전번호 확인이 필요합니다.");
+      if (secretSend && !desktop) await ensureWebArduinoPort();
       const senderGateKey = secretSend ? await unlockSecret() : secretGatePublic;
       if (!sameAccount()) return;
       if (draftReplyKey && !replyTo) throw new Error("답장 원문을 불러오거나 답장을 취소한 뒤 보내세요.");
@@ -1531,6 +1641,17 @@ function App(){
   if(compatibility.blocking.length>0)return <main className="auth-shell"><section className="auth-card compatibility-card" role="alert"><BrandMark className="brand-mark"/><h1>이 환경에서는 안전하게 실행할 수 없습니다</h1><p>다음 필수 기능을 사용할 수 없습니다.</p><ul>{compatibility.blocking.map(item=><li key={item}>{item}</li>)}</ul><p className="notice">브라우저를 최신 Chrome, Edge, Firefox 또는 Safari로 업데이트하고 HTTPS 주소로 접속하세요. Arduino 펌웨어 설정은 Windows 앱에서만 지원합니다.</p><button className="primary" onClick={()=>location.reload()}>환경을 바꾼 뒤 다시 확인</button></section></main>;
   const capabilities=compatibility.capabilities;
 
+  if (pendingLogin) return <main className="auth-shell"><section className="auth-card">
+    <BrandMark className="brand-mark"/><h1>새 기기 로그인 확인</h1>
+    <p>이 계정은 새 기기 로그인에 Arduino 확인을 사용합니다.</p>
+    {(desktop || capabilities.webSerial && !isAndroidApp) && <button type="button" className="primary"
+      disabled={busy} onClick={() => void pendingAction(true)}>연결된 Arduino로 확인</button>}
+    <p>이미 로그인한 기기의 ‘기기 관리’에서 이 기기를 선택하고 아래 코드를 입력하세요.</p>
+    <code className="approval-code" aria-label="새 기기 확인 코드">{pendingLogin.code || "코드를 새로고침하세요"}</code>
+    <button type="button" disabled={busy} onClick={() => void pendingAction(false)}>확인 상태 새로고침</button>
+    <button type="button" disabled={busy} onClick={() => leavePending("계정 비밀번호를 입력해 다시 로그인하세요.")}>로그인으로 돌아가기</button>
+    <p role="status">{notice}</p></section></main>;
+
   if (!session) {
     const usernameField = registrationField("username");
     const passwordField = registrationField("password");
@@ -1567,33 +1688,18 @@ function App(){
         <label>초대 코드<input {...inviteField.props} value={inviteCode} onChange={e=>setInviteCode(e.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} required placeholder="초대 코드 입력"/></label>
         {inviteField.hint}
       </div>}
+      {registering && <fieldset className="signup-board-choice"><legend>비밀채팅용 Arduino</legend>
+        <label><input type="radio" name="board-setup" checked={!registerBoardNow} onChange={() => setRegisterBoardNow(false)}/>건너뛰기</label>
+        <label><input type="radio" name="board-setup" checked={registerBoardNow} onChange={() => setRegisterBoardNow(true)}/>가입 후 등록하기</label>
+        <small>{registerBoardNow ? "Windows 앱에서 보드를 연결해 등록합니다." : "나중에 비밀채팅을 사용할 때 등록할 수 있습니다."}</small>
+      </fieldset>}
       {registering && registrationFeedback && <p className="registration-feedback" role="alert">{registrationFeedback}</p>}
       <button className="primary auth-submit" disabled={busy || (androidConnection.enabled && androidConnection.status !== "ready")}>{busy?"처리 중…":registering?"계정 만들기":"로그인"}</button>
     </form>
-    {!desktop&&!isAndroidApp&&<details className="auth-security-note"><summary>비밀 대화와 Arduino 안내</summary><p>일반 채팅은 웹에서 바로 사용할 수 있습니다. Arduino는 비밀 대화를 열 때만 연결하며, 펌웨어 설정은 Windows 앱에서 진행합니다.</p></details>}
-    {revokedBindingDetected&&<section className="revoked-recovery"><strong>이 PC는 폐기된 장치입니다</strong><p>폐기 자체는 취소되지 않습니다. 이 PC를 새 장치로 등록해 로그인할 수 있습니다.</p><button className="primary" onClick={()=>void registerRevokedComputerAgain()} disabled={busy}>이 PC를 새 장치로 다시 등록</button></section>}
+    {!desktop&&!isAndroidApp&&<details className="auth-security-note"><summary>비밀 대화와 Arduino 안내</summary><p>일반 채팅은 웹에서 바로 사용할 수 있습니다. 비밀채팅용 보드는 Windows 앱에서 등록하세요. 새 기기 로그인에도 보드를 사용하려면 기기 관리에서 켜세요.</p></details>}
     {notice&&<p className="auth-notice" role="status">{notice}</p>}
   </section></div></main>;
   }
-  if (approvalRequired && (!bootstrapRequired || !desktop || firmwareAvailable === false)) return (
-    <main className="auth-shell"><section className="auth-card">
-      <BrandMark className="brand-mark"/>
-      <h1>{isAndroidApp ? "Android 장치 승인 대기" : desktop ? "장치 승인 대기" : "웹 장치 승인 대기"}</h1>
-      {bootstrapRequired ? <p>이 서버는 첫 장치를 등록할 때 Arduino를 확인합니다. 개인 펌웨어를 준비한 Windows 앱에서 이 계정의 첫 장치를 설정하세요.</p>
-        : <>
-          <p>새 장치 <small>{session.deviceId}</small></p>
-          <div>승인 확인 코드 <code className="approval-code" aria-label="승인 확인 코드">{approvalCode || "확인 불가"}</code></div>
-          {trustedApproval ? <>
-            <p>이미 로그인한 내 장치에서 <b>메뉴 → 신뢰 장치 → 이 장치 승인</b>을 여세요. 여기에 표시된 코드와 계정 비밀번호를 입력하고 승인하세요.</p>
-            <button type="button" className="link" onClick={() => void refreshApprovalCode()} disabled={busy}>확인 코드 새로고침</button>
-          </> : <p>이 서버는 새 장치를 등록할 때 Arduino를 확인합니다. 승인된 데스크톱 앱의 신뢰 장치 목록에서 코드를 비교한 뒤 승인하세요.</p>}
-        </>}
-      <button className="primary" type="button" onClick={backToLogin}>승인 후 다시 로그인</button>
-      {notice && <p role="status">{notice}</p>}
-    </section></main>
-  );
-  if(approvalRequired)return <main className="auth-shell"><section className="auth-card keypad-auth-card"><h1>장치 승인 대기</h1><p className="notice">비밀번호만으로 새 장치를 신뢰하지 않습니다.</p><p className="notice">지원되는 Arduino가 한 대만 연결되었을 때에만 자동으로 선택합니다.</p><p className="warning">승인 확인 코드: <strong>{approvalCode||"확인 불가"}</strong></p><button className="link" onClick={()=>void refreshArduinoPorts()} disabled={arduinoBusy||arduinoDetecting}>{arduinoDetecting?"Arduino 찾는 중...":"Arduino 다시 찾기"}</button>{bootstrapRequired&&<div className="pin-panel"><strong>Arduino 키패드 PIN 설정</strong><p>앱에는 PIN을 입력하지 않습니다. 펌웨어가 올라간 뒤 키패드에서 새 PIN을 두 번 입력합니다.</p>{keypadSettings}</div>}{bootstrapRequired&&<button className="primary" onClick={()=>void bootstrap()} disabled={!firmwareAvailable||arduinoBusy||arduinoDetecting}>{arduinoBusy?"Arduino 설정 중...":"Arduino 자동 설정 및 첫 장치 승인"}</button>}<p className="notice">{arduinoStatus}</p><button className="link" onClick={()=>{lockCryptoProfile();setSession(null)}}>로그인 화면으로</button><p>{notice}</p></section></main>;
-
   if (adminMode && session) {
     const closeAdmin = () => { history.pushState({}, "", "/"); setAdminMode(false); };
     if (isAdmin) return <AdminPanel key={`${session.userId}:${session.deviceId}`} session={session} onClose={closeAdmin}/>;
@@ -1657,7 +1763,7 @@ function App(){
         {showMainMenu&&<div className="popover-menu sidebar-menu">
           <span className="menu-section">계정</span>
           <ShareHandle key={session.userId + ":" + session.deviceId} username={session.username} session={session}/>
-          <button onClick={()=>{setShowMainMenu(false);setShowProfile(true)}}>프로필</button><button onClick={()=>openSocial()}>친구 · 그룹 · 서버</button>{capabilities.notifications&&notificationPermission!=="granted"&&<button onClick={()=>{setShowMainMenu(false);void enableNotifications()}}>알림 켜기</button>}<span className="menu-section">보안</span><button onClick={()=>{setShowMainMenu(false);setShowDevices(true)}}>신뢰 장치</button>{!isAndroidApp&&<button onClick={()=>{setShowMainMenu(false);setShowArduino(true);if(desktop)void refreshArduinoPorts()}}>Arduino 보안</button>}{isAdmin&&<button onClick={()=>{setShowMainMenu(false);history.pushState({},"","/admin");setAdminMode(true)}}>관리자 패널</button>}<button className="menu-danger" onClick={()=>void performLogout()}>로그아웃</button>
+          <button onClick={()=>{setShowMainMenu(false);setShowProfile(true)}}>프로필</button><button onClick={()=>openSocial()}>친구 · 그룹 · 서버</button>{capabilities.notifications&&notificationPermission!=="granted"&&<button onClick={()=>{setShowMainMenu(false);void enableNotifications()}}>알림 켜기</button>}<span className="menu-section">보안</span><button onClick={()=>{setShowMainMenu(false);setShowDevices(true)}}>기기 관리</button><button onClick={openArduino}>비밀채팅용 Arduino</button>{isAdmin&&<button onClick={()=>{setShowMainMenu(false);history.pushState({},"","/admin");setAdminMode(true)}}>관리자 패널</button>}<button className="menu-danger" onClick={()=>void performLogout()}>로그아웃</button>
         </div>}
       </header>
       {!selected && statusNotice}
@@ -1850,6 +1956,9 @@ function App(){
             <Paperclip size={20} className="file-glyph"/>
             <b id={"content-" + m.message_id}>{secretFile ? "비밀 파일" : "파일"} · {m.fileEnvelope.fileName}</b>
             <small>{Math.ceil(m.fileEnvelope.size / 1024)} KB · {secretFile ? "메모리 열람만" : "암호문 무결성 검증"}</small>
+          </button> : m.secretLocked ? <button type="button" className="secret-unlock" id={"content-" + m.message_id}
+            disabled={busy || !capabilities.localStorage} onClick={() => void openSecretChat()}>
+            {arduinoSetupRequired ? "Arduino 등록하고 비밀 내용 열기" : "비밀 내용 열기"}
           </button> : <p id={"content-" + m.message_id} dir={streamAuthors ? "auto" : undefined}>{m.plaintext}</p>}
           <footer className="message-meta" data-incoming-id={!mine ? m.message_id : undefined}
             data-readable={!mine && !m.decryptError && !m.secretLocked}>
@@ -1904,20 +2013,20 @@ function App(){
         <button type="button" onClick={() => { changeSelectedFile(null); composerInputRef.current?.focus(); }}
           disabled={attachmentLocked}>첨부 취소</button>
       </div>}
-      {!isAndroidApp && showComposerOptions && <div className="composer-options" id="composer-options-panel">
+      {showComposerOptions && <div className="composer-options" id="composer-options-panel">
         {!capabilities.localStorage && <p className="compatibility-inline">이 브라우저의 로컬 저장소를 사용할 수 없어 Arduino 비밀 기능만 비활성화했습니다.</p>}
         <div className="secret-toolbar">
           <label className="secret-toggle" title="Arduino PIN 승인 후에만 전송·열람할 비밀 메시지"><input type="checkbox" checked={secretSend}
             onChange={e => changeSecretSend(e.target.checked)} disabled={!capabilities.localStorage || attachmentLocked}/><span>비밀 메시지로 보내기</span></label>
-          <button className="secret-unlock" type="button" onClick={() => void unlockSecret()} disabled={!capabilities.localStorage || busy || !conversationAccepted}>{secretGatePublic ? "PIN으로 비밀 내용 열기" : "비밀 채팅 준비"}</button>
+          <button className="secret-unlock" type="button" onClick={() => void openSecretChat()} disabled={!capabilities.localStorage || busy || !conversationAccepted}>{arduinoSetupRequired ? "비밀채팅용 Arduino 등록" : secretGatePublic ? "PIN으로 비밀 내용 열기" : "비밀 채팅 준비"}</button>
         </div>
       </div>}
       <form className="composer" onSubmit={submitMessage}>
         <div className="compose-tools">
-          {!isAndroidApp && <button type="button" className="composer-options-trigger" aria-label="보안 옵션" title="보안 옵션" aria-expanded={showComposerOptions}
+          <button type="button" className="composer-options-trigger" aria-label="보안 옵션" title="보안 옵션" aria-expanded={showComposerOptions}
             aria-controls={showComposerOptions ? "composer-options-panel" : undefined} data-secret={secretSend} onClick={() => setShowComposerOptions(v => !v)}>
             <Sliders size={19}/>{secretSend && <b>비밀</b>}
-          </button>}
+          </button>
           <label className="file-button" title="파일 첨부"><Paperclip size={21}/><span>파일</span><input key={selected.conversation_id} type="file" aria-label="파일 첨부"
             disabled={attachmentLocked} onChange={event => {
               const file = event.currentTarget.files?.[0];
@@ -1944,7 +2053,7 @@ function App(){
         </div>
         <button className="primary send-button" aria-label={secretSend?"비밀 메시지 전송":"메시지 전송"}
           aria-describedby={selectedFile ? "attachment-details" : undefined}
-          disabled={attachmentLocked||attachmentTooLarge||Boolean(draftReplyKey && !draftReplySource)||!peerKeysStable||(secretSend&&!allPeerDevicesVerified)||(!draft.trim()&&!selectedFile)}>
+          disabled={attachmentLocked||attachmentTooLarge||Boolean(draftReplyKey && !draftReplySource)||!peerKeysStable||(secretSend&&(arduinoSetupRequired||!allPeerDevicesVerified||isAndroidApp||(!desktop&&!capabilities.webSerial)))||(!draft.trim()&&!selectedFile)}>
           <PaperPlane size={20}/><span>{busy?sendState==="uploading"?"업로드 중":sendState==="sending"?"전송 중":"암호화 중":sendState==="failed"?"다시 전송":secretSend?"비밀 전송":"전송"}</span>
         </button>
         <small id="composer-help" className="composer-help">Enter 전송 · Shift+Enter 줄바꿈</small>
@@ -1959,28 +2068,55 @@ function App(){
       </button></>}
     </div>}
     </section>
-      {showArduino&&<div className="modal-backdrop"><section className="device-modal" role="dialog" aria-modal="true" aria-label={desktop?"Arduino 설정":"Arduino 연결"}>
-        <header><strong>{desktop?"Arduino 설정":"Arduino 연결"}</strong><button disabled={arduinoBusy} onClick={()=>setShowArduino(false)}>닫기</button></header>
-        {desktop?<div className="arduino-panel">
-          <strong>Arduino 키패드 추가 인증</strong>
-          <p className="notice">지원되는 Arduino 한 대를 USB에 연결하면 자동으로 선택합니다.</p>
-          {firmwareAvailable && arduinoSetupRequired&&<p className="warning">이 승인 장치에서 사용할 Arduino와 키패드를 처음 설정하세요.</p>}
-          <div className="arduino-controls"><button onClick={()=>void refreshArduinoPorts()} disabled={arduinoBusy||arduinoDetecting}>{arduinoDetecting?"찾는 중...":"Arduino 다시 찾기"}</button><button onClick={()=>{setArduinoBusy(true);void authArduino("arduino.connect").catch(e=>setArduinoStatus(String(e))).finally(()=>setArduinoBusy(false))}} disabled={arduinoBusy||arduinoSetupRequired}>자동 연결 테스트</button></div>
-          {firmwareAvailable === false && <p className="notice">{FIRMWARE_SETUP_NOTICE}</p>}
-          {firmwareAvailable && <details open={arduinoSetupRequired}><summary>{arduinoSetupRequired?"이 PC용 Arduino 키패드 처음 설정":"키패드 PIN·키바인딩 변경"}</summary>{keypadSettings}<div className="pin-change">{!arduinoSetupRequired&&<button onClick={()=>void migrateLegacyKeypadFirmware()} disabled={arduinoBusy}>기존 펌웨어를 키패드용으로 전환</button>}<button onClick={()=>void changeArduinoPin()} disabled={arduinoBusy}>{arduinoSetupRequired?"키패드 설정 시작":"현재 PIN 인증 후 키바인딩·PIN 다시 적용"}</button></div></details>}
-          <small>{arduinoStatus}</small>
-        </div>:<div className="arduino-panel">
-          <strong>설정된 Arduino 연결</strong>
-          <p className="notice">웹에서는 펌웨어와 키 배치를 변경하지 않습니다. Windows 앱에서 설정을 마친 Arduino를 USB로 연결한 뒤 아래 버튼을 누르세요.</p>
-          <p className="notice">Chrome 또는 Edge의 장치 선택 창에서 Arduino를 선택하고 키패드 PIN을 입력하세요.</p>
-          {arduinoSetupRequired&&<p className="warning">이 장치의 Arduino 설정이 완료되지 않았습니다. 먼저 Windows 앱에서 펌웨어와 키패드 PIN을 설정하세요.</p>}
-          {!capabilities.webSerial&&<p className="warning">현재 브라우저에는 Web Serial이 없습니다. 일반 채팅은 계속 사용할 수 있으며, Arduino 비밀 기능은 Windows 앱 또는 Web Serial 지원 브라우저에서 여세요.</p>}
-          <button className="primary" onClick={()=>{setArduinoBusy(true);setArduinoStatus("브라우저에서 Arduino를 선택하세요.");void selectWebArduinoPort().then(()=>authArduino("arduino.connect")).catch(e=>setArduinoStatus(`연결 실패: ${String(e)}`)).finally(()=>setArduinoBusy(false))}} disabled={!capabilities.webSerial||arduinoBusy||arduinoSetupRequired}>{arduinoBusy?"연결 확인 중...":"Arduino 연결 확인"}</button>
-          <small>{arduinoStatus}</small>
-        </div>}
-      </section></div>}
+      {showArduino && <dialog ref={boardDialog} className="device-modal trusted-device-dialog board-dialog" aria-label="비밀채팅용 Arduino"
+        onCancel={e => { e.preventDefault(); if (!arduinoBusy) setShowArduino(false); }}>
+        <header><strong>비밀채팅용 Arduino</strong>
+          <button type="button" disabled={arduinoBusy} onClick={() => setShowArduino(false)}>닫기</button></header>
+        <div className="arduino-panel">
+          {enrollmentMode === null ? <p>계정의 보드 등록 상태를 확인하고 있습니다.</p>
+            : enrollmentMode === "configured" ? <p>등록된 보드를 USB로 연결하면 키패드 PIN으로 비밀채팅을 열 수 있습니다.</p>
+            : enrollmentMode === "rebind" ? <p>이전 기기에 등록한 보드를 연결하고 기존 키패드 PIN으로 확인하세요.</p>
+            : <p>비밀 메시지와 파일을 사용하려면 이 계정에 보드를 한 번 등록하세요. 일반 대화와 기기 로그인은 지금 바로 사용할 수 있습니다.</p>}
+          {desktop && <>
+            {firmwareAvailable === false && <p>{FIRMWARE_SETUP_NOTICE}</p>}
+            {firmwareAvailable && enrollmentMode && enrollmentMode !== "rebind" && <details open={enrollmentMode !== "configured"}>
+              <summary>{enrollmentMode === "first" ? "첫 보드 등록" : "키패드 PIN·키 배치 변경"}</summary>
+              <form onSubmit={e => {e.preventDefault(); void changeArduinoPin();}}>
+                <p>지원되는 보드 한 대를 USB에 연결하세요. 키패드 PIN은 보드에서 직접 입력합니다.</p>
+                {enrollmentMode === "first" && <label>계정 비밀번호<input type="password" autoComplete="current-password"
+                  required value={boardPassword} onChange={e => setBoardPassword(e.target.value)} disabled={arduinoBusy}/></label>}
+                {keypadSettings}
+                <button className="primary" type="submit" disabled={arduinoBusy || (enrollmentMode === "first" && !boardPassword)}>
+                  {arduinoBusy ? "설정 중…" : enrollmentMode === "first" ? "Arduino 등록" : "현재 PIN으로 확인하고 변경"}
+                </button>
+              </form>
+              {enrollmentMode === "configured" && <button type="button" disabled={arduinoBusy}
+                onClick={() => void migrateLegacyKeypadFirmware()}>이전 펌웨어를 키패드용으로 전환</button>}
+            </details>}
+          </>}
+          {enrollmentMode === "rebind" && (desktop || capabilities.webSerial && !isAndroidApp) && <button className="primary" type="button" disabled={arduinoBusy} onClick={() => void changeArduinoPin()}>기존 보드 다시 연결</button>}
+          {!desktop && (enrollmentMode === "first" || enrollmentMode === "rebind" && (isAndroidApp || !capabilities.webSerial)) && <p>개인 펌웨어를 준비한 Windows 앱에 같은 계정으로 로그인한 뒤, 메뉴에서 ‘비밀채팅용 Arduino’를 여세요.</p>}
+          {!desktop && enrollmentMode === "configured" && <p>{capabilities.webSerial && !isAndroidApp
+            ? "아래에서 USB 보드를 선택하고 키패드에 PIN을 입력하세요."
+            : "등록한 보드를 컴퓨터에 연결하고 Mac·Windows 앱이나 USB 직렬 연결을 지원하는 브라우저에서 비밀채팅을 여세요."}</p>}
+          <div className="arduino-controls">
+            <button type="button" disabled={arduinoBusy} onClick={() => {setArduinoStatus(""); setEnrollmentRevision(v => v + 1);}}>등록 상태 다시 확인</button>
+            {desktop && <button type="button" disabled={arduinoBusy || arduinoDetecting} onClick={() => void refreshArduinoPorts()}>USB 보드 찾기</button>}
+            {enrollmentMode === "configured" && (desktop || capabilities.webSerial && !isAndroidApp) &&
+              <button type="button" disabled={arduinoBusy} onClick={() => {
+                setArduinoBusy(true);
+                const selectedPort = desktop ? Promise.resolve() : selectWebArduinoPort();
+                void selectedPort.then(() => authArduino("arduino.connect")).catch(e => setArduinoStatus(friendlyError(e))).finally(() => setArduinoBusy(false));
+              }}>보드 연결 확인</button>}
+          </div>
+          <small role="status">{arduinoStatus}</small>
+        </div>
+      </dialog>}
       {showDevices && <TrustedDevicePanel key={"trusted-devices:" + session.userId + ":" + session.deviceId} session={session}
-        onClose={() => setShowDevices(false)} onHardwareAction={desktop ? hardwareDeviceAction : undefined}/>}
+        policyEnabled={approvalPolicy} onPolicyChange={setApprovalPolicy}
+        setupRequired={arduinoSetupRequired} onEnroll={() => {setShowDevices(false); openArduino();}}
+        hardwareGrant={desktop || capabilities.webSerial && !isAndroidApp ? getManagementGrant : undefined}
+        onClose={() => setShowDevices(false)}/>}
       {verification&&<div className="modal-backdrop verification-backdrop"><section className="device-modal" role="dialog" aria-modal="true" aria-label="안전번호 확인"><header><strong>상대 안전번호 비교</strong><button disabled={verificationBusy} onClick={()=>setVerification(null)}>취소</button></header><p>상대방과 별도 채널에서 아래 번호를 비교하고, 상대방에게 확인한 번호를 입력하세요.</p><code className="safety-number">{verification.safetyNumber}</code><form onSubmit={confirmPeerVerification}><label>확인한 안전번호<input autoFocus value={verificationInput} onChange={e=>setVerificationInput(e.target.value)} required autoComplete="off"/></label><p role="alert">{verificationError}</p><button className="primary" disabled={verificationBusy||!verificationInput.trim()}>번호 확인 및 검증</button></form></section></div>}
       {secretPreview&&<div className="modal-backdrop secret-content"><section className="device-modal secret-preview"><header><strong>비밀 첨부 · 보호된 메모리 열람</strong><button onClick={()=>setSecretPreview(old=>{if(old)URL.revokeObjectURL(old.url);return null})}>닫기</button></header>{secretPreview.mime.startsWith("image/")?<img src={secretPreview.url} alt={secretPreview.name} draggable={false} style={{maxWidth:"100%",maxHeight:"70vh"}}/>:<iframe title={secretPreview.name} src={secretPreview.url} sandbox="" style={{width:"100%",height:"60vh",border:0}}/>}<p className="notice">다운로드·복사·인쇄를 제공하지 않으며, 창을 전환하거나 열람 시간이 끝나면 즉시 잠급니다.</p></section></div>}{showProfile&&<ProfilePanel session={session} onClose={()=>setShowProfile(false)}/>} <SocialPanel key={session.userId+":"+session.deviceId} session={session} open={showSocial}
         initialSection={socialEntry.section} initialServerId={socialEntry.serverId} initialAction={socialEntry.action}

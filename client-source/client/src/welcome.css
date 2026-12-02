@@ -140,3 +140,13 @@
   .auth-spread { min-height: 420px; }
   .akfes-shell .auth-spread > .auth-card { padding-block: 24px; }
 }
+
+.signup-board-choice {
+  display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 0;
+  border: 1px solid var(--workspace-line); border-radius: 10px; padding: 8px 12px 12px;
+}
+.signup-board-choice legend { font-weight: 600; padding-inline: 4px; }
+.akfes-shell .auth-spread .signup-board-choice label { display: flex; align-items: center; gap: 6px; margin: 0; }
+.akfes-shell .auth-spread .signup-board-choice input[type="radio"] { width: 16px; min-height: 0; height: 16px; margin: 0; }
+.signup-board-choice small { flex-basis: 100%; color: var(--workspace-muted); }
+.board-dialog form { display: grid; gap: 10px; }

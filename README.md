@@ -1,119 +1,38 @@
 # AKFES Secure Messenger
 
-AKFES is a device-oriented end-to-end encrypted messenger with a web client,
-desktop apps for macOS and Windows, and mobile clients for Android and iOS.
-This repository is the public source of the original AKFES project;
-security protocol, authorization, and deployment boundaries remain owned by the
-canonical implementation in this repository.
+웹, macOS, Windows, Android, iPhone·iPad에서 메시지와 파일을 주고받는 자체 호스팅 종단간 암호화 메신저입니다.
 
-## Source layout
+## 프로젝트 구조
 
-| Component | Source and setup |
-| --- | --- |
-| Web, macOS, Windows and Android | [Shared React interface and Tauri apps](client-source/client/) · [Client build guide](client-source/README_KO.md) |
-| iPhone and iPad | [SwiftUI client and Xcode setup](client-source/ios/README.md) |
-| Native encryption and optional hardware | [Rust core](client-source/akfes-core/) · [Encrypted Arduino firmware source](client-source/arduino/) |
-| Messaging server | [FastAPI service and tests](server-source/server/) · [Server guide](server-source/README_KO.md) |
-| Deployment | [Local and hosted configurations](server-source/deploy/) · [Local setup guide](LOCAL_TEST_GUIDE_KO.md) |
+| 구성 | 역할 | 코드와 문서 |
+| --- | --- | --- |
+| 클라이언트 | 웹과 데스크톱·Android 앱은 React 화면을 공유하고, iPhone·iPad 앱은 SwiftUI를 사용합니다. | [React·Tauri](client-source/client/) · [SwiftUI](client-source/ios/) · [Rust 암호화 코어](client-source/akfes-core/) · [빌드 안내](client-source/README_KO.md) |
+| 서버 | FastAPI가 계정·기기 인증, 암호화된 메시지·파일 전달, 관리자 기능을 담당합니다. 로컬 Docker 구성은 PostgreSQL과 Redis를 사용합니다. | [서버 코드](server-source/server/) · [배포 구성](server-source/deploy/) · [운영 안내](server-source/README_KO.md) |
+| Arduino | 키패드가 달린 보드로 비밀채팅을 열고, 원하는 계정은 새 기기 로그인도 승인할 수 있습니다. 공개 저장소에는 암호화된 펌웨어 원본을 보관합니다. | [펌웨어와 복원 안내](client-source/arduino/) |
 
-## What contributors may customize
+## 가입과 기기 관리
 
-- visual tokens, layout, accessibility, and localization;
-- presentation-only React components;
-- tests, documentation, performance, and bug fixes that preserve the protocol;
-- security improvements accompanied by negative tests.
+- **가입**할 때 보드를 등록하거나 건너뛰고 일반 대화를 시작할 수 있습니다. 나중에 비밀채팅을 쓰려면 Windows 앱에서 첫 보드를 등록하세요.
+- **새 기기 로그인**은 기본적으로 비밀번호를 사용합니다. 등록된 보드로 추가 확인하려면 **메뉴 → 기기 관리 → 새 기기 로그인 시 Arduino 확인**을 켜세요.
+- **기기 관리**에서 로그인한 기기를 확인하고, 비밀번호로 다른 기기의 연결을 해제할 수 있습니다.
 
-Changes to authentication, E2EE, device trust, message envelopes, server roles,
-database migrations, Arduino grants, or release signing are **security-boundary
-changes**, not ordinary UI customization. They require maintainer review and the
-verification rules in [SECURITY.md](SECURITY.md).
+## Mac에서 실행
 
-Read [the customization boundary](docs/CUSTOMIZATION_BOUNDARY.md),
-[protocol governance](docs/PROTOCOL_GOVERNANCE.md), and
-[architecture](ARCHITECTURE.md) before contributing. UI work should also follow
-the research-backed [interaction design foundations](docs/DESIGN_FOUNDATIONS.md).
+1. Finder에서 `AKFES 서버 열기.command`를 더블클릭합니다.
+2. **Enter**를 누르면 메신저가 열립니다. 관리자 패널은 **2**를 입력하고 **Enter**를 누릅니다.
 
-## Local development
+초대 코드, 같은 Wi-Fi에서 접속하는 방법, Windows·SQLite 개발 환경은 [로컬 실행 안내](LOCAL_TEST_GUIDE_KO.md)를 참고하세요.
 
-For the persistent macOS Docker server, double-click `AKFES 서버 열기.command` in
-Finder. Press Return to open Messenger, or enter `2` and press Return to open the
-admin panel. The launcher starts Docker Desktop and the server when needed.
-The existing `START_AKFES_DOCKER.command` shortcut opens the admin panel directly.
-In the Finder menu, choose `3` to check the launcher with Docker offline, or `4`
-to test startup, both web entry points, and data persistence on a disposable
-server with Docker Desktop running. For automation, run
-`python3 scripts/check_local_server.py quick --json` or use `restart` for the
-Docker check.
-Open `AKFES_DOCKER_LOGIN.command` for the initial operator login.
-`STOP_AKFES_DOCKER.command` stops the services and keeps their data. See
-[the Mac setup guide](LOCAL_TEST_GUIDE_KO.md) for the storage locations and restart instructions.
+## 개발과 기여
 
-For the separate SQLite development setup on macOS:
+인증·암호화 규약 변경에는 유지관리자 검토와 보안 검증이 필요합니다. [구조](ARCHITECTURE.md) · [기여 방법](CONTRIBUTING.md) · [보안 정책 및 제보](SECURITY.md)
 
-Double-click `START_AKFES.command` to open the local app, or run:
+UI와 프로토콜의 변경 범위는 별도 문서에서 관리합니다. [디자인 원칙](docs/DESIGN_FOUNDATIONS.md) · [커스터마이징 범위](docs/CUSTOMIZATION_BOUNDARY.md) · [프로토콜 변경 절차](docs/PROTOCOL_GOVERNANCE.md)
 
-```zsh
-./START_LOCAL_TEST_MACOS.sh
-```
-
-Use `STOP_AKFES.command` to stop it. Data stays in `.local-test`. This local
-setup does not require an active hosted server. See [the local guide](LOCAL_TEST_GUIDE_KO.md)
-for invitation codes, native iOS simulator access, and repeatable checks.
-
-On Windows PowerShell:
-
-```powershell
-.\START_LOCAL_TEST_NO_DOCKER.ps1
-```
-
-For client-only development:
-
-```powershell
-cd .\client-source\client
-npm ci
-npm run dev
-```
-
-Build output, local databases, bundled Arduino toolchains, secrets, and release
-archives are intentionally excluded from Git. The release scripts regenerate
-them from reviewed source.
-
-To check registration, new-device approval, friend profiles, and navigation
-between servers, channels, and group chats in a disposable database,
-run `python scripts/check_browser_smoke.py` from the root with the
-locked Python and npm dependencies installed and Node 22 on your path. It uses
-local Chrome by default. To use Playwright's Chromium, install it with
-`npx playwright install chromium` in `client-source/client` and set
-`AKFES_PLAYWRIGHT_CHANNEL=chromium`.
-
-## Preparing a GitHub upload
-
-From the repository root, run the offline check before publishing:
+게시 전에는 다음 명령으로 작업 파일, 스테이징 영역, Git 이력과 암호화된 펌웨어를 검사하세요.
 
 ```sh
-python3 scripts/check_publish.py --staged --history
+python3 scripts/check_publish.py --staged --history --require-firmware-archive
 ```
 
-The check covers working files eligible for Git, the exact staging area, and
-commits reachable from local branches, tags and remote-tracking refs. It reports
-paths and finding types for recognized private keys, access tokens, deployment
-credentials, databases, and files excluded by the current ignore rules. Review
-the staged diff yourself for personal information, screenshots and credentials
-outside those formats. Keep local accounts, invitations, signing settings,
-device data and build products on the machine. GitHub Actions repeats the
-working-file and history checks on pull requests and pushes to `main`.
-
-## Security model
-
-The official server treats every client—including modified clients—as hostile.
-It validates schemas, authorization, conversation state, device identity,
-ratchet metadata, quotas, and rate limits server-side. A custom client can alter
-its own interface; it cannot grant itself authority, upload executable UI to the
-server, change another client's code, or make the server decrypt messages.
-
-## License and official identity
-
-Source code is available under the [MIT License](LICENSE). “AKFES”, official
-logos, official hosted services, and signed official releases are not granted by
-that license; see [TRADEMARKS.md](TRADEMARKS.md). Forks must not represent
-themselves as an official AKFES release.
+소스에는 MIT 라이선스가 적용됩니다. AKFES 이름·로고·공식 배포물에는 별도의 상표 정책이 적용됩니다. [라이선스](LICENSE) · [상표 정책](TRADEMARKS.md)

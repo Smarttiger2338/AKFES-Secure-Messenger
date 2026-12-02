@@ -18,6 +18,8 @@ Do not include passwords, access tokens, private keys, Arduino PIN material, inv
 - Server management operations require an explicit `owner` or `admin` membership role, and only accepted friends can be added to groups or servers.
 - Calls are limited to accepted direct conversations. Signaling frames are device-identity signed and media uses WebRTC DTLS-SRTP; call media is never persisted by AKFES.
 - Revoked devices and sessions cannot regain authority through refresh, WebSocket reconnect, cached grants, or another API role.
+- New accounts can defer Arduino enrollment. Enrollment enables hardware-gated features. Requiring a board for new-device sign-in is a separate account setting. Changing that setting requires the password and a registered board.
+- A new device awaiting hardware approval can check its approval status and complete a board challenge. It gains messaging access after approval and a fresh sign-in proving possession of its device identity.
 - Administrator and Arduino grants are one-time, short-lived, actor/device/action bound, and fail closed when their security dependency is unavailable.
 - Identity-key changes block sending until the user explicitly re-establishes trust.
 - Release artifacts are hash verified. Production distribution must additionally require the intended Windows publisher signature and a release manifest from a protected release process.

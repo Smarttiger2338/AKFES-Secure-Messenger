@@ -10,7 +10,8 @@ Native SwiftUI client using the web client's navy/blue palette, conversation hie
 - Device proof-of-possession for returning logins
 - Keychain-backed session restoration and logout
 - Proactive session renewal with continued use by already-open conversations and WebSocket reconnects
-- Pending-device approval status and refresh flow
+- Optional Arduino setup guidance at signup, and an account device list with password-confirmed revocation
+- New-device sign-in with a confirmation code when the account has enabled Arduino approval. An already approved hardware-capable client can confirm the iOS login.
 - Signed PreKey rotation and a 20-key One-Time PreKey pool
 - Server-backed conversation list with unread, pinned, muted, archived, and request state
 - User search, new direct-conversation requests, and recipient-owned accept/reject controls
@@ -42,6 +43,8 @@ Native SwiftUI client using the web client's navy/blue palette, conversation hie
 ## Open locally
 
 Open `AKFESMessenger.xcodeproj` in Xcode, select an iPhone simulator or a development device, and run the `AKFESMessenger` scheme.
+
+From the repository root, run `AKFES_IOS_TEST_ACCOUNT_CHECK=true ./client-source/ios/Tests/run-ui-check.sh` to check signup, skipping the board, device settings and returning login on a temporary iPhone simulator.
 
 Account registration, login, device identity, device proof, session restoration, PreKey upload, conversation listing, peer device-binding verification, Safety Number confirmation, encrypted text and file messaging, realtime events, read receipts, typing presence, APNs push registration, verified same-account device synchronization, and foreground 1:1 voice/video calls use the existing server contract. APNs delivery additionally requires Apple signing capabilities and server `.p8` credentials. Secret Arduino-gated content is not connected yet.
 
@@ -136,9 +139,7 @@ Physical checks exercise voice calls initiated by
 both sides, mute/end, video acceptance/rejection, camera toggle and video calling
 in both directions. They inspect DTLS, audio RTP and encoded/decoded video frame
 statistics. Files and process restoration remain covered by the simulator run.
-The physical iPad 9th generation run passed on 2026-11-15 with no failed/skipped
-tests or runtime warnings; the dated [parity record](../../PLATFORM_PARITY_KO.md)
-summarizes the device checks. Audio uses the SDK's AudioEngine module with
-explicit input/output availability and balanced recording/playout cleanup.
+Audio uses the SDK's AudioEngine module with explicit input/output availability and balanced recording/playout cleanup.
 AVAudioSession activation/deactivation runs off the main actor. Video tests
 require fresh frame increments, including after toggling the camera back on.
+See the [platform support and verification guide](../../PLATFORM_PARITY_KO.md).

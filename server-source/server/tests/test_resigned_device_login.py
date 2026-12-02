@@ -50,6 +50,5 @@ def test_valid_new_signature_for_same_keys_does_not_revoke_device_trust(monkeypa
 
         changed_keys = _device_payload(payload["username"], payload["password"])
         changed = client.post("/api/auth/login", json={**changed_keys, "device_id": device_id})
-        assert changed.status_code == 200, changed.text
-        assert changed.json()["requires_approval"] is True
-        assert changed.json()["key_changed"] is True
+        assert changed.status_code == 409, changed.text
+        assert client.get("/api/devices", headers={"Authorization": f"Bearer {returned.json()['session_token']}"}).status_code == 200

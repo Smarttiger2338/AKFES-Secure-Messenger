@@ -17,13 +17,14 @@ CREATED_DEVICE=false
 PEER_PID=""
 PREVIEW_PID=""
 DESIGN_CHECK="${AKFES_IOS_TEST_DESIGN_CHECK:-false}"
+ACCOUNT_CHECK="${AKFES_IOS_TEST_ACCOUNT_CHECK:-false}"
 PHYSICAL="${AKFES_IOS_TEST_PHYSICAL:-false}"
 SOCIAL_CHECK=false
 if [[ "${AKFES_IOS_TEST_GROUP_CHECK:-false}" == true || "${AKFES_IOS_TEST_COMMUNITY_CHECK:-false}" == true ]]; then
   SOCIAL_CHECK=true
 fi
-if [[ "$PHYSICAL" == true && ( "$DESIGN_CHECK" == true || "${AKFES_IOS_TEST_READ_CHECK:-false}" == true || "${AKFES_IOS_TEST_REPLY_CHECK:-false}" == true || "$SOCIAL_CHECK" == true ) ]]; then
-  print -u2 '읽음·답장·그룹·커뮤니티 및 화면 검사는 iPhone 시뮬레이터에서 실행해 주세요.'
+if [[ "$PHYSICAL" == true && ( "$ACCOUNT_CHECK" == true || "$DESIGN_CHECK" == true || "${AKFES_IOS_TEST_READ_CHECK:-false}" == true || "${AKFES_IOS_TEST_REPLY_CHECK:-false}" == true || "$SOCIAL_CHECK" == true ) ]]; then
+  print -u2 '계정·읽음·답장·그룹·커뮤니티 및 화면 검사는 iPhone 시뮬레이터에서 실행해 주세요.'
   exit 2
 fi
 TEST_SCHEME="${AKFES_IOS_TEST_SCHEME:-AKFESMessenger}"
@@ -50,7 +51,7 @@ cleanup() {
   "$ROOT/STOP_LOCAL_TEST_MACOS.sh" > "$STATE/stop.log" 2>&1 || true
   if [[ "$CREATED_DEVICE" == true ]]; then
     xcrun simctl shutdown "$AKFES_IOS_TEST_DEVICE" >/dev/null 2>&1 || true
-    if [[ "$DESIGN_CHECK" == true || "${AKFES_IOS_TEST_REPLY_CHECK:-false}" == true || "$SOCIAL_CHECK" == true ]]; then
+    if [[ "$ACCOUNT_CHECK" == true || "$DESIGN_CHECK" == true || "${AKFES_IOS_TEST_REPLY_CHECK:-false}" == true || "$SOCIAL_CHECK" == true ]]; then
       xcrun simctl delete "$AKFES_IOS_TEST_DEVICE"
     fi
   fi
@@ -61,7 +62,9 @@ if [[ "$PHYSICAL" != true ]]; then
   xcrun simctl boot "$AKFES_IOS_TEST_DEVICE" 2>/dev/null || true
   xcrun simctl bootstatus "$AKFES_IOS_TEST_DEVICE" -b > "$STATE/boot.log" 2>&1
 fi
-if [[ "$PHYSICAL" != true && ( "$DESIGN_CHECK" == true || -n "${AKFES_IOS_TEST_WEB_DIST:-}" ) ]]; then
+if [[ "$ACCOUNT_CHECK" == true ]]; then
+  "$ROOT/START_LOCAL_TEST_MACOS.sh" --api-only | sed '/Registration invite:/d'
+elif [[ "$PHYSICAL" != true && ( "$DESIGN_CHECK" == true || -n "${AKFES_IOS_TEST_WEB_DIST:-}" ) ]]; then
   # Keep the web peer on a fixed build while the development UI changes.
   "$ROOT/START_LOCAL_TEST_MACOS.sh" --no-browser --api-only | sed '/Registration invite:/d'
   export VITE_AKFES_API_BASE="http://127.0.0.1:$AKFES_LOCAL_API_PORT" VITE_AKFES_AUTH_BASE="http://127.0.0.1:$AKFES_LOCAL_API_PORT"
@@ -102,7 +105,11 @@ if [[ "$TEST_SCHEME" == "AKFESMessenger-LocalPhone" ]]; then
   done
   [[ -f "$STATE/iphone-proxy.pid" ]] || { print -u2 "TLS relay failed; see $STATE/tls.log"; exit 1; }
 fi
-node "$ROOT/client-source/client/tests/e2e/ios-peer.mjs" > "$STATE/peer.log" 2>&1 &
+if [[ "$ACCOUNT_CHECK" == true ]]; then
+  node "$ROOT/client-source/ios/Tests/account-fixture.mjs" > "$STATE/peer.log" 2>&1 &
+else
+  node "$ROOT/client-source/client/tests/e2e/ios-peer.mjs" > "$STATE/peer.log" 2>&1 &
+fi
 PEER_PID=$!
 PEER_READY=false
 for attempt in {1..60}; do
