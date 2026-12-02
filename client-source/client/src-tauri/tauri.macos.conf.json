@@ -1,0 +1,25 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "AKFES Messenger",
+      "width": 1240,
+      "height": 820,
+      "minWidth": 900,
+      "minHeight": 640,
+      "center": true,
+      "contentProtected": true,
+      "titleBarStyle": "Overlay",
+      "hiddenTitle": true,
+      "trafficLightPosition": { "x": 20, "y": 24 },
+      "theme": "Dark",
+      "backgroundColor": "#121c29"
+    }]
+  },
+  "bundle": {
+    "targets": ["app"],
+    "icon": ["icons/brand/icon.icns", "icons/brand/icon.png"],
+    "macOS": { "minimumSystemVersion": "13.0", "infoPlist": "Info.macos.plist" }
+  }
+}

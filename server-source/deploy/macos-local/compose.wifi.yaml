@@ -1,0 +1,27 @@
+# Combine with compose.yaml for an opt-in Mac Wi-Fi session. The Mac terminates
+# HTTPS and publishes only this restricted gateway on the selected Wi-Fi address.
+services:
+  wifi-api:
+    extends:
+      file: compose.friend.yaml
+      service: friend-api
+    restart: "no"
+    networks:
+      default: {}
+      wifi-edge:
+        aliases: [friend-api]
+
+  wifi-web:
+    extends:
+      file: compose.friend.yaml
+      service: friend-web
+    restart: "no"
+    depends_on: !override
+      wifi-api:
+        condition: service_healthy
+    ports: !override
+      - "127.0.0.1:${AKFES_WIFI_BACKEND_PORT:?}:8080"
+    networks: [wifi-edge]
+
+networks:
+  wifi-edge: {}

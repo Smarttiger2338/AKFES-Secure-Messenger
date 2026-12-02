@@ -1,0 +1,23 @@
+services:
+  friend-vpn:
+    image: tailscale/tailscale@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
+    entrypoint: ["tailscaled"]
+    command: ["--tun=userspace-networking", "--statedir=/var/lib/tailscale", "--socket=/var/run/tailscale/tailscaled.sock"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - friend-node-state:/var/lib/tailscale
+    tmpfs:
+      - /tmp
+      - /var/run/tailscale
+    networks: [friend-edge]
+    logging:
+      driver: local
+      options: {max-size: 5m, max-file: "2"}
+
+networks:
+  friend-edge: {}
+volumes:
+  friend-node-state: {}

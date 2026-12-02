@@ -1,0 +1,6 @@
+.akfes-brand-mark { display: inline-grid; place-items: center; width: 32px; height: 32px; flex: 0 0 auto; vertical-align: middle; }
+.akfes-brand-glyph { display: block; width: 100%; height: 100%; object-fit: contain; user-select: none; -webkit-user-select: none; pointer-events: none; }
+.akfes-brand-mark.akfes-brand-tile { background: linear-gradient(145deg, #243c57, #132337); border: 1px solid #d3e4fc1f; border-radius: 28%; box-shadow: inset 0 1px 0 #ffffff08; }
+.akfes-brand-tile > .akfes-brand-glyph { width: 82%; height: 82%; }
+.brand-mark.akfes-brand-mark { background: linear-gradient(145deg, #243c57, #132337); border: 1px solid #d3e4fc1f; box-shadow: inset 0 1px 0 #ffffff08; }
+.brand-mark.akfes-brand-mark > .akfes-brand-glyph { width: 82%; height: 82%; }

@@ -1,0 +1,6 @@
+# The check builds the working tree under its disposable project's tags.
+services:
+  app:
+    image: ${COMPOSE_PROJECT_NAME:?}-server:check
+  web:
+    image: ${COMPOSE_PROJECT_NAME:?}-web:check

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <mask id="fold-space" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+      <path d="M27.2 8.5C31.6 5.6 37.4 6.4 41.2 10.1L53.9 22.8C57.6 26.6 58.4 32.4 55.5 36.8L43.2 54.2C39.7 59.1 32.8 60.1 28.1 56.1L10.8 41.6C6.1 37.7 5.8 30.7 10 26.3Z" fill="white"/>
+      <path d="M29.3 24.5C30.7 22.9 33.2 22.8 34.7 24.3L40.5 30.1C42.1 31.7 42 34.2 40.3 35.6L34.5 40.5C32.9 41.9 30.5 41.7 29.1 40.1L24.4 34.5C23 32.9 23.1 30.5 24.5 29Z" fill="black"/>
+    </mask>
+  </defs>
+  <g mask="url(#fold-space)">
+    <path d="M0 0h64v64H0Z" fill="#c7d9f0"/>
+    <path d="M39 8C47 19 42 25 35 28L27 32C18 37 19 45 26 54L37 63L66 40L57 13Z" fill="#91c8c5"/>
+    <path d="M39 8C47 19 42 25 35 28L27 32C18 37 19 45 26 54" stroke="#e8f4f2" stroke-opacity=".28" stroke-width=".8"/>
+  </g>
+</svg>

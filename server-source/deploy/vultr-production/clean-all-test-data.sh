@@ -63,7 +63,7 @@ db_psql() {
 db_running="$(docker inspect --format '{{.State.Running}}' akfes-production-db-1 2>/dev/null || true)"
 [[ "$db_running" == true ]] || { echo 'AKFES database container is not running.' >&2; exit 1; }
 
-allowed_tables_sql="'admin_mfa','admin_passkeys','alembic_version','arduino_grants','attachments','community_server_members','community_servers','conversation_members','conversations','devices','encrypted_files','friendships','messages','prekey_claim_leases','prekeys','security_audit_events','sessions','users'"
+allowed_tables_sql="'admin_mfa','admin_passkeys','alembic_version','arduino_grants','attachments','community_server_members','community_servers','conversation_members','conversations','devices','encrypted_files','friendships','messages','prekey_claim_leases','prekeys','push_registrations','security_audit_events','sessions','users'"
 unknown_tables="$(db_psql -Atqc "SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename NOT IN ($allowed_tables_sql) ORDER BY tablename")"
 if [[ -n "$unknown_tables" ]]; then
   echo 'Refusing cleanup because unrecognized public tables exist:' >&2

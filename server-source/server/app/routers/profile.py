@@ -8,12 +8,15 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from email.message import EmailMessage
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from redis.exceptions import WatchError
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 from starlette.concurrency import run_in_threadpool
 
 from app.core.audit import record_security_event
@@ -22,12 +25,17 @@ from app.core.database import get_db
 from app.core.rate_limit import allow
 from app.core.redis_client import make_redis_client
 from app.core.security import get_current_user
+from app.models.device import Device
 from app.models.user import User
 from app.models.social import Friendship
 
 router = APIRouter()
+MAX_CONTACT_ATTEMPTS = 5
 EMAIL_RE = re.compile(r'^[^\s@]+@[^\s@]+\.[^\s@]+$')
 PHONE_RE = re.compile(r'^\+[1-9][0-9]{7,14}$')
+FRIEND_SHARE_HOST_FILE = Path('/run/akfes-friend-share/host')
+_DNS_LABEL = rb'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+_FRIEND_DNS_NAME = re.compile(rb'(' + _DNS_LABEL + rb'\.' + _DNS_LABEL + rb'\.ts\.net)\n?')
 
 
 class ProfileResponse(BaseModel):
@@ -65,6 +73,20 @@ class ProfileUpdate(BaseModel):
 class AvatarResponse(BaseModel):
     avatar_data_url: str | None = None
     accent_color: str = '#7867f5'
+
+
+class PeerProfileResponse(AvatarResponse):
+    user_id: str
+    username: str
+    nickname: str
+    status_text: str
+    bio: str
+    cover_data_url: str | None = None
+
+
+class ContactSharingResponse(BaseModel):
+    discoverable: bool
+    origin: str | None
 
 
 class ContactStart(BaseModel):
@@ -141,18 +163,52 @@ async def get_profile(current:tuple=Depends(get_current_user)):
     user,_=current;return _response(user)
 
 
+@router.get('/me/contact-sharing', response_model=ContactSharingResponse)
+def get_contact_sharing(current: tuple = Depends(get_current_user)):
+    user, _ = current
+    origin = None
+    if user.discoverable_by_username and settings.ROUTE_PROFILE == 'all':
+        # Only the Mac launcher publishes this read-only marker after private
+        # Serve is configured. Read on demand so switching it off takes effect.
+        try:
+            with FRIEND_SHARE_HOST_FILE.open('rb') as marker:
+                match = _FRIEND_DNS_NAME.fullmatch(marker.read(255))
+            if match:
+                origin = 'https://' + match.group(1).decode('ascii')
+        except OSError:
+            pass
+    return ContactSharingResponse(discoverable=user.discoverable_by_username, origin=origin)
+
+
+async def visible_profile(db: AsyncSession, viewer_id: str, user_id: str, *fields) -> User:
+    query = select(User).options(load_only(*fields)).where(User.id == user_id, User.disabled_at.is_(None))
+    if viewer_id != user_id:
+        pair_key = ':'.join(sorted((viewer_id, user_id)))
+        status = select(Friendship.status).where(Friendship.pair_key == pair_key).scalar_subquery()
+        visibility = func.coalesce(User.profile_visibility, 'friends')
+        query = query.where(
+            func.coalesce(status, 'none') != 'blocked',
+            or_(visibility == 'public', (visibility == 'friends') & (status == 'accepted')),
+        )
+    target = await db.scalar(query)
+    if target is None:
+        raise HTTPException(404, 'Profile not found')
+    return target
+
+
 @router.get('/{user_id}/avatar',response_model=AvatarResponse)
 async def get_profile_avatar(user_id:str,current:tuple=Depends(get_current_user),db:AsyncSession=Depends(get_db)):
-    viewer,_=current
-    target=(await db.execute(select(User).where(User.id==user_id,User.disabled_at.is_(None)))).scalar_one_or_none()
-    if target is None:raise HTTPException(404,'Profile not found')
-    visibility=target.profile_visibility or 'friends'
-    allowed=viewer.id==target.id or visibility=='public'
-    if not allowed and visibility=='friends':
-        pair_key=':'.join(sorted((viewer.id,target.id)))
-        allowed=(await db.execute(select(Friendship.id).where(Friendship.pair_key==pair_key,Friendship.status=='accepted'))).scalar_one_or_none() is not None
-    if not allowed:raise HTTPException(404,'Profile not found')
+    target = await visible_profile(db, current[0].id, user_id, User.avatar_data_url, User.accent_color)
     return AvatarResponse(avatar_data_url=target.avatar_data_url,accent_color=target.accent_color or '#7867f5')
+
+
+@router.get('/{user_id}/card', response_model=PeerProfileResponse)
+async def get_peer_profile(user_id: str, current: tuple = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    target = await visible_profile(db, current[0].id, user_id, User.username, User.nickname, User.status_text,
+                                   User.bio, User.accent_color, User.avatar_data_url, User.cover_data_url)
+    return PeerProfileResponse(user_id=target.id, username=target.username, nickname=target.nickname or target.username,
+        status_text=target.status_text or '', bio=target.bio or '', accent_color=target.accent_color or '#7867f5',
+        avatar_data_url=target.avatar_data_url, cover_data_url=target.cover_data_url)
 
 
 @router.patch('/me',response_model=ProfileResponse)
@@ -183,35 +239,72 @@ async def start_contact_verification(body:ContactStart,current:tuple=Depends(get
     if (await db.execute(select(User.id).where(func.lower(column)==target if body.kind=='email' else column==target))).scalar_one_or_none():
         raise HTTPException(409,'This contact address is already in use')
     verification_id=str(uuid.uuid4());code=f'{secrets.randbelow(1_000_000):06d}'
-    record=json.dumps({'user_id':user.id,'device_id':device.device_id,'kind':body.kind,'target':target,'digest':_digest(verification_id,code),'attempts':0},separators=(',',':'))
+    record = json.dumps({
+        'user_id': user.id, 'device_id': device.device_id, 'session_version': device.session_version,
+        'kind': body.kind, 'target': target, 'digest': _digest(verification_id, code), 'attempts': 0,
+    }, separators=(',', ':'))
     client=make_redis_client(purpose='security',socket_connect_timeout=1,socket_timeout=2)
-    try:await client.set(f'akfes:contact:{verification_id}',record,ex=settings.CONTACT_VERIFICATION_TTL_SECONDS,nx=True)
+    try:
+        stored=await client.set(f'akfes:contact:{verification_id}',record,ex=settings.CONTACT_VERIFICATION_TTL_SECONDS,nx=True)
+    except Exception as exc:
+        raise HTTPException(503,'Contact verification is temporarily unavailable') from exc
     finally:await client.aclose()
+    if not stored:raise HTTPException(503,'Could not allocate contact verification state')
     try:await run_in_threadpool(_send_email if body.kind=='email' else _send_sms,target,code)
     except Exception as exc:
         client=make_redis_client(purpose='security');
-        try:await client.delete(f'akfes:contact:{verification_id}')
+        try:
+            try:await client.delete(f'akfes:contact:{verification_id}')
+            except Exception:pass
         finally:await client.aclose()
         raise HTTPException(503,'Contact verification provider is unavailable') from exc
     await record_security_event(db,f'profile.{body.kind}_verification_start','allowed',user_id=user.id,device_id=device.device_id)
-    result={'verification_id':verification_id,'expires_in':settings.CONTACT_VERIFICATION_TTL_SECONDS}
-    if settings.DEBUG:result['debug_code']=code
-    return result
+    return {'verification_id':verification_id,'expires_in':settings.CONTACT_VERIFICATION_TTL_SECONDS}
+
+
+async def _consume_contact_verification(client, body: ContactConfirm, user_id: str, device: Device) -> dict:
+    key = f'akfes:contact:{body.verification_id}'
+    digest = _digest(body.verification_id, body.code)
+    # Conflicting confirmations change the record at most once per failed attempt or successful use.
+    for _ in range(MAX_CONTACT_ATTEMPTS + 2):
+        try:
+            async with client.pipeline() as transaction:
+                await transaction.watch(key)
+                raw = await transaction.get(key)
+                if raw is None:
+                    raise HTTPException(400, 'Unknown or expired verification')
+                record = json.loads(raw)
+                if (record.get('user_id') != user_id or record.get('device_id') != device.device_id
+                        or record.get('session_version') != device.session_version):
+                    raise HTTPException(400, 'Verification owner or session mismatch')
+                if record['attempts'] >= MAX_CONTACT_ATTEMPTS:
+                    raise HTTPException(429, 'Too many verification attempts')
+                valid = hmac.compare_digest(record['digest'], digest)
+                transaction.multi()
+                if valid:
+                    transaction.delete(key)
+                else:
+                    record['attempts'] += 1
+                    transaction.set(key, json.dumps(record, separators=(',', ':')), keepttl=True)
+                await transaction.execute()
+                if valid:
+                    return record
+                raise HTTPException(400, 'Invalid verification code')
+        except WatchError:
+            continue
+    raise HTTPException(503, 'Contact verification is temporarily unavailable')
 
 
 @router.post('/contact/confirm',response_model=ProfileResponse)
 async def confirm_contact(body:ContactConfirm,current:tuple=Depends(get_current_user),db:AsyncSession=Depends(get_db)):
-    user,device=current;key=f'akfes:contact:{body.verification_id}';client=make_redis_client(purpose='security')
+    user,device=current
+    client=make_redis_client(purpose='security')
     try:
-        raw=await client.get(key)
-        if raw is None:raise HTTPException(400,'Unknown or expired verification')
-        record=json.loads(raw)
-        if record.get('user_id')!=user.id or record.get('device_id')!=device.device_id:raise HTTPException(400,'Verification owner mismatch')
-        attempts=int(record.get('attempts',0))+1
-        if attempts>5:await client.delete(key);raise HTTPException(429,'Too many verification attempts')
-        if not hmac.compare_digest(str(record.get('digest')), _digest(body.verification_id,body.code)):
-            record['attempts']=attempts;await client.set(key,json.dumps(record,separators=(',',':')),keepttl=True);raise HTTPException(400,'Invalid verification code')
-        await client.delete(key)
+        record = await _consume_contact_verification(client, body, user.id, device)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(503,'Contact verification is temporarily unavailable') from exc
     finally:await client.aclose()
     now=datetime.now(timezone.utc)
     if record['kind']=='email':user.email=record['target'];user.email_verified_at=now

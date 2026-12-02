@@ -122,7 +122,6 @@ services:
     pids_limit: 160
     env_file:
       - .env.production
-      - ${AKFES_SECRET_ENV:-/opt/akfes/secrets/production.env}
     environment:
       ROUTE_PROFILE: api
       CONTROL_PLANE_ENABLED: "true"
@@ -134,6 +133,7 @@ services:
       DATABASE_URL: postgresql+asyncpg://akfes_api:${POSTGRES_API_PASSWORD}@db:5432/akfes
       REDIS_SECURITY_URL: rediss://akfes_api_sec:${REDIS_SECURITY_API_PASSWORD}@security-redis:6380/0
       REDIS_REALTIME_URL: rediss://akfes_api_rt:${REDIS_REALTIME_API_PASSWORD}@realtime-redis:6379/0
+      SECRET_KEY: ${SECRET_KEY:?missing API security key}
       REDIS_REALTIME_SUBSCRIBE_ENABLED: "false"
       DB_TLS_CA_FILE: /run/zt/ca.crt
       DB_TLS_CERT_FILE: /run/zt/node1-api.crt
@@ -147,10 +147,17 @@ services:
       # after Docker NAT instead of rate-limiting every user as one gateway IP.
       FORWARDED_ALLOW_IPS: "*"
       FILES_DIR: /app/encrypted-files
-      ADMIN_USERNAMES: '["admin"]'
+      ADMIN_USERNAMES: '[]'
+      ADMIN_USER_IDS: '${ADMIN_USER_IDS:-[]}'
       ADMIN_MFA_ENCRYPTION_KEY: ${ADMIN_MFA_ENCRYPTION_KEY:?missing administrator MFA key}
       ADMIN_WEBAUTHN_RP_ID: api.akfes.pe.kr
       ADMIN_WEBAUTHN_ORIGIN: https://api.akfes.pe.kr
+      APNS_ENABLED: ${APNS_ENABLED:-false}
+      APNS_TEAM_ID: ${APNS_TEAM_ID:-}
+      APNS_KEY_ID: ${APNS_KEY_ID:-}
+      APNS_KEY_FILE: /run/zt/apns-key.p8
+      APNS_TOPIC: ${APNS_TOPIC:-io.github.smarttiger2338.akfes.messenger.ios}
+      APNS_TOKEN_ENCRYPTION_KEY: ${APNS_TOKEN_ENCRYPTION_KEY:-}
     volumes:
       - ${AKFES_SECRETS_DIR}/node1-api:/run/zt-ro:ro
       - ${AKFES_DATA_DIR}/files:/app/encrypted-files
@@ -172,20 +179,22 @@ services:
     pids_limit: 128
     env_file:
       - .env.production
-      - ${AKFES_SECRET_ENV:-/opt/akfes/secrets/production.env}
     environment:
       ROUTE_PROFILE: realtime
+      APNS_ENABLED: "false"
       CONTROL_PLANE_ENABLED: "false"
       AUTH_ISSUER_ENABLED: "false"
       ARDUINO_VERIFIER_ENABLED: "false"
       ARDUINO_MASTER_SECRET: NOT-PROVISIONED-IN-REALTIME
       ADMIN_USERNAMES: '[]'
+      ADMIN_USER_IDS: '[]'
       ADMIN_MFA_ENCRYPTION_KEY: NOT-PROVISIONED-IN-REALTIME
       AUTO_CREATE_SCHEMA: "false"
       FILES_ENABLED: "false"
       DATABASE_URL: postgresql+asyncpg://akfes_node2:${POSTGRES_NODE2_PASSWORD}@db:5432/akfes
       REDIS_SECURITY_URL: rediss://akfes_node2_sec:${REDIS_SECURITY_NODE2_PASSWORD}@security-redis:6380/0
       REDIS_REALTIME_URL: rediss://akfes_node2_rt:${REDIS_REALTIME_NODE2_PASSWORD}@realtime-redis:6379/0
+      SECRET_KEY: ${SECRET_KEY:?missing realtime security key}
       REDIS_REALTIME_SUBSCRIBE_ENABLED: "true"
       DB_TLS_CA_FILE: /run/zt/ca.crt
       DB_TLS_CERT_FILE: /run/zt/node2-api.crt
@@ -239,14 +248,15 @@ services:
     pids_limit: 160
     env_file:
       - .env.production
-      - ${AKFES_SECRET_ENV:-/opt/akfes/secrets/production.env}
     environment:
       ROUTE_PROFILE: auth
+      APNS_ENABLED: "false"
       REDIS_REALTIME_SUBSCRIBE_ENABLED: "false"
       CONTROL_PLANE_ENABLED: "false"
       AUTH_ISSUER_ENABLED: "true"
       ARDUINO_VERIFIER_ENABLED: "true"
       ADMIN_USERNAMES: '[]'
+      ADMIN_USER_IDS: '[]'
       ADMIN_MFA_ENCRYPTION_KEY: NOT-PROVISIONED-IN-AUTH
       EMAIL_SMTP_PASSWORD: ""
       SMS_WEBHOOK_BEARER: ""
@@ -255,6 +265,9 @@ services:
       DATABASE_URL: postgresql+asyncpg://akfes_auth:${POSTGRES_AUTH_PASSWORD}@db:5432/akfes
       REDIS_SECURITY_URL: rediss://akfes_auth_sec:${REDIS_SECURITY_AUTH_PASSWORD}@security-redis:6380/0
       REDIS_REALTIME_URL: rediss://akfes_auth_rt:${REDIS_REALTIME_AUTH_PASSWORD}@realtime-redis:6379/0
+      SECRET_KEY: ${SECRET_KEY:?missing auth security key}
+      REGISTRATION_INVITE_SHA256: ${REGISTRATION_INVITE_SHA256:?missing registration invite digest}
+      ARDUINO_MASTER_SECRET: ${ARDUINO_MASTER_SECRET:?missing Arduino master secret}
       DB_TLS_CA_FILE: /run/zt/ca.crt
       DB_TLS_CERT_FILE: /run/zt/node1-auth.crt
       DB_TLS_KEY_FILE: /run/zt/node1-auth.key

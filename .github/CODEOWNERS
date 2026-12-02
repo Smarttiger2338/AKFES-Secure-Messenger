@@ -9,3 +9,7 @@
 /*RELEASE*.ps1 @Smarttiger2338
 /DEPLOY_*.ps1 @Smarttiger2338
 /SECURITY.md @Smarttiger2338
+/.github/ @Smarttiger2338
+/.gitignore @Smarttiger2338
+/scripts/check_publish.py @Smarttiger2338
+/scripts/tests/test_publish_check.py @Smarttiger2338

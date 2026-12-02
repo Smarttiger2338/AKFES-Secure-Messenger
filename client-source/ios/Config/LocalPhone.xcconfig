@@ -1,0 +1,6 @@
+// Generated Mac address and public development CA; private keys stay on the Mac.
+AKFES_LOCAL_BUNDLE_IDENTIFIER = io.github.smarttiger2338.akfes.messenger.ios.local
+#include? "../../../.local-test/iphone/Connection.xcconfig"
+#include? "../../../.local-test/iphone/Signing.xcconfig"
+CODE_SIGN_ENTITLEMENTS = AKFESMessenger/LocalPhone.entitlements
+CODE_SIGN_STYLE = Automatic

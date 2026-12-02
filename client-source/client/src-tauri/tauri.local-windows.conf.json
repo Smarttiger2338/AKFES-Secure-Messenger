@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "io.github.smarttiger2338.akfes.messenger.windows.local",
+  "build": {
+    "beforeBuildCommand": "npm run build:windows:local",
+    "frontendDist": "../dist-windows"
+  },
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:1420 ws://127.0.0.1:1420; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset: blob:; object-src 'none'; frame-src blob:; base-uri 'none'; form-action 'none'"
+    }
+  }
+}

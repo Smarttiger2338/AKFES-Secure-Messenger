@@ -1,0 +1,17 @@
+{
+  "root": "01fd4f0e41339f446fa54784be007c3d84a92d7cce236b081c5f6ec9d5bdd215",
+  "sendChain": "8a03ad79253f0b5b17541e267a9add99851e786f4a58d25ad35984797e49f195",
+  "messageKey": "267520e16eb71d81a093900f468c248a239e43573f184e93052af96950b97693",
+  "aad": "AKFES-E2EE-v4|11111111-1111-4111-8111-111111111111|22222222-2222-4222-8222-222222222222|33333333-3333-4333-8333-333333333333|44444444-4444-4444-8444-444444444444|00112233445566778899aabbccddeeff|0|text",
+  "plaintext": "AKFES 교차 호환 🔐",
+  "nonce": "BwcHBwcHBwcHBwcH",
+  "ciphertext": "4UbilEaRKvJneNTtjHsjbAw49UFqqRo1qiDvKzF8jamPlppspE50gg==",
+  "ciphertextHex": "e146e29446912af26778d4ed8c7b236c0c38f5416aa91a35aa20ef2b317c8da98f969a6ca44e7482",
+  "filePlaintext": "공유 파일 🔐",
+  "fileSize": "18",
+  "fileKey": "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=",
+  "fileNonce": "CQkJCQkJCQkJCQkJ",
+  "fileCiphertext": "uE5wm4ej7kcKGFNzxdzE6jyKOf7SVC2EqK74gOxQyRPafA==",
+  "fileHash": "UeXoQUXElShU8ODwMKdtJ7SBCAgvEilOMX75ZYMfPTM=",
+  "fileCiphertextHex": "b84e709b87a3ee470a185373c5dcc4ea3c8a39fed2542d84a8aef880ec50c913da7c"
+}

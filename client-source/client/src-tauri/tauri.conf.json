@@ -19,11 +19,13 @@
         "minWidth": 760,
         "minHeight": 520,
         "center": true,
-        "contentProtected": true
+        "contentProtected": true,
+        "theme": "Dark",
+        "backgroundColor": "#121c29"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' https://api.akfes.pe.kr wss://api.akfes.pe.kr; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset: blob:; object-src 'none'; frame-src blob:; base-uri 'none'; form-action 'none'",
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://api.akfes.pe.kr wss://api.akfes.pe.kr; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset: blob:; object-src 'none'; frame-src blob:; base-uri 'none'; form-action 'none'",
       "capabilities": [
         "main-capability"
       ],
@@ -34,6 +36,8 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Smarttiger2338",
+    "icon": ["icons/brand/icon.png", "icons/brand/icon.ico", "icons/brand/icon.icns"],
     "targets": [
       "nsis"
     ]

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "AKFES Messenger",
+  "version": "12.4.29",
+  "build": {
+    "beforeBuildCommand": "npm run build:android",
+    "frontendDist": "../dist-android"
+  },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "AKFES Messenger",
+      "useHttpsScheme": true,
+      "contentProtected": true,
+      "backgroundColor": "#121c29"
+    }],
+    "security": {
+      "capabilities": ["android-main"],
+      "csp": "default-src 'self'; connect-src 'self' ipc: https://ipc.localhost https://api.akfes.pe.kr wss://api.akfes.pe.kr; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset: blob:; object-src 'none'; frame-src blob:; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "bundle": { "android": { "minSdkVersion": 28 } }
+}

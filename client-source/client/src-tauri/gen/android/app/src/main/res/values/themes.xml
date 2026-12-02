@@ -1,0 +1,11 @@
+<resources>
+    <style name="Theme.akfes_messenger_client" parent="Theme.MaterialComponents.NoActionBar">
+        <item name="android:windowBackground">#121C29</item>
+        <item name="android:statusBarColor">#121C29</item>
+        <item name="android:navigationBarColor">#121C29</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="colorPrimary">#88B2F0</item>
+        <item name="colorSecondary">#91C8C5</item>
+    </style>
+</resources>

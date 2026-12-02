@@ -1,6 +1,6 @@
 # Design QA — mobile-derived profile and messenger shell
 
-- Source visual truth: `C:\Users\tiger\.codex\generated_images\01a00577-b0a7-7382-9691-4d272d7da2a9\exec-503a58f8-9435-4621-8060-af11c0a503b3.png`
+- Reproduce the profile view by running `npm run dev` in `client-source/client` and opening `/?ui-preview&profile-preview`.
 - Desktop implementation: `reports/design-qa/implementation-profile-desktop.png`
 - Mobile implementation: `reports/design-qa/implementation-profile-mobile.png`
 - Combined comparison: `reports/design-qa/comparison-profile.png`

@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "macos-local-capability",
+  "description": "Local macOS window controls and fixed local backend startup.",
+  "platforms": ["macOS"],
+  "windows": ["main"],
+  "local": true,
+  "permissions": ["core:window:allow-start-dragging", "core:window:allow-toggle-maximize", "allow-start-local-backend"]
+}

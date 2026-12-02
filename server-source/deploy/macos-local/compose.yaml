@@ -1,0 +1,129 @@
+name: akfes-mac-local
+
+x-build: &build
+  context: ../../..
+  dockerfile: server-source/deploy/macos-local/Dockerfile
+  args:
+    PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:?}
+
+x-runtime: &runtime
+  restart: unless-stopped
+  logging:
+    driver: local
+    options:
+      max-size: 10m
+      max-file: "3"
+
+x-health-timing: &health-timing
+  interval: 30s
+  start_period: 60s
+  start_interval: 2s
+  timeout: 5s
+  retries: 3
+
+services:
+  db:
+    <<: *runtime
+    image: ${POSTGRES_IMAGE:?}
+    environment:
+      POSTGRES_DB: akfes
+      POSTGRES_USER: akfes
+      POSTGRES_PASSWORD: ${AKFES_LOCAL_DB_PASSWORD:?}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      <<: *health-timing
+      test: ["CMD", "pg_isready", "-U", "akfes", "-d", "akfes"]
+
+  security-redis:
+    <<: *runtime
+    image: ${REDIS_IMAGE:?}
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - security-data:/data
+    healthcheck: &redis-health
+      <<: *health-timing
+      test: ["CMD", "redis-cli", "ping"]
+
+  realtime-redis:
+    <<: *runtime
+    image: ${REDIS_IMAGE:?}
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    tmpfs:
+      - /data
+    healthcheck: *redis-health
+
+  app:
+    <<: *runtime
+    image: akfes-mac-server:local
+    pull_policy: never
+    build:
+      <<: *build
+      target: server
+    environment:
+      DEBUG: "true"
+      ROUTE_PROFILE: all
+      AUTO_CREATE_SCHEMA: "true"
+      DATABASE_URL: postgresql+asyncpg://akfes:${AKFES_LOCAL_DB_PASSWORD:?}@db:5432/akfes
+      REDIS_SECURITY_URL: redis://security-redis:6379/0
+      REDIS_REALTIME_URL: redis://realtime-redis:6379/0
+      REDIS_REQUIRED_FOR_READY: "true"
+      RATE_LIMIT_FAIL_CLOSED: "true"
+      ARDUINO_MASTER_SECRET: ${AKFES_LOCAL_ARDUINO_SECRET:?}
+      REGISTRATION_INVITE_SHA256: ${AKFES_LOCAL_INVITE_SHA256:?}
+      REQUIRE_FIRST_DEVICE_ARDUINO: "false"
+      REQUIRE_DEVICE_POP: "true"
+      JWT_ALGORITHM: RS256
+      JWT_PRIVATE_KEY_FILE: /run/akfes-local/jwt-private.pem
+      JWT_PUBLIC_KEY_FILE: /run/akfes-local/jwt-public.pem
+      SECRET_KEY: ${AKFES_LOCAL_APP_SECRET:?}
+      ADMIN_USERNAMES: '[]'
+      ADMIN_USER_IDS: '${AKFES_LOCAL_ADMIN_USER_IDS:?}'
+      ADMIN_MFA_ENCRYPTION_KEY: ${AKFES_LOCAL_ADMIN_MFA_SECRET:?}
+      ADMIN_WEBAUTHN_RP_ID: 127.0.0.1
+      ADMIN_WEBAUTHN_ORIGIN: http://127.0.0.1:${AKFES_LOCAL_WEB_PORT:-1425}
+      CORS_ORIGINS: &origins '["http://127.0.0.1:${AKFES_LOCAL_WEB_PORT:-1425}","http://tauri.localhost","tauri://localhost"]'
+      WS_ALLOWED_ORIGINS: *origins
+      TRUSTED_HOSTS: '["127.0.0.1","localhost"]'
+      FILES_DIR: /app/encrypted-files
+    depends_on:
+      db:
+        condition: service_healthy
+      security-redis:
+        condition: service_healthy
+      realtime-redis:
+        condition: service_healthy
+    volumes:
+      - jwt-keys:/run/akfes-local
+      - encrypted-files:/app/encrypted-files
+      # The loopback API can read only the optional advertised hostname.
+      - type: bind
+        source: ../../../.akfes-docker/${COMPOSE_PROJECT_NAME:?}/friend-share
+        target: /run/akfes-friend-share
+        read_only: true
+    healthcheck:
+      <<: *health-timing
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
+
+  web:
+    <<: *runtime
+    image: akfes-mac-web:local
+    pull_policy: never
+    build:
+      <<: *build
+      target: web
+    depends_on:
+      app:
+        condition: service_healthy
+        restart: true
+    ports:
+      - "127.0.0.1:${AKFES_LOCAL_WEB_PORT:-1425}:80"
+    healthcheck:
+      <<: *health-timing
+      test: ["CMD-SHELL", "test -s /usr/share/nginx/html/index.html && wget -q -O /dev/null http://127.0.0.1/health/ready"]
+
+volumes:
+  db-data:
+  security-data:
+  jwt-keys:
+  encrypted-files:

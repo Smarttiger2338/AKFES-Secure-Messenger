@@ -1,60 +1,257 @@
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ChatCircleDots, DotsThree, MagnifyingGlass, Paperclip, PaperPlane, Phone, ShieldCheck, Sliders, UserCircle, UsersThree, VideoCamera } from "./Icons";
+import { Fragment, useCallback, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { LocalDesktopContext } from "./DesktopShell";
+import { TrustedDevicePanel } from "./TrustedDevicePanel";
+import { BrandMark } from "./BrandMark";
+import { isAndroidApp, saveAndroidDocument } from "./android-runtime";
+import { AndroidConnectionCard, useAndroidConnection } from "./AndroidConnection";
+import { useAndroidBack } from "./android-navigation";
+import { ArrowLeft, Check, DotsThree, MagnifyingGlass, Paperclip, PaperPlane, Phone, Reply, ShieldCheck, Sliders, UserCircle, UsersThree, VideoCamera, X } from "./Icons";
 import {
   apiBase, apiIsConfigurable, productionApiConfigured, setApiBase, register, login, logout, refreshSession,
   createDeviceChallenge, listConversations, searchUsers, openDirect, acceptConversation, rejectConversation, getMessages, getUserKeys,
-  updateConversationSettings, markConversationRead,
-  claimDevicePreKey, uploadPreKeys, sendMessageBatch, websocketUrl, uploadEncryptedFile, discardEncryptedFile, registerSecretGate,
-  downloadEncryptedFile, listDevices, approveDevice, revokeDevice, revokeAllOtherDevices,
+  updateConversationSettings,
+  claimDevicePreKey, uploadPreKeys, sendMessageBatch, messageDeliveryStatus, websocketUrl, uploadEncryptedFile, discardEncryptedFile, registerSecretGate,
+  downloadEncryptedFile, getPendingDeviceStatus, approveDevice, revokeDevice, revokeAllOtherDevices,
   createArduinoChallenge, getArduinoBootstrapProvisioning, verifyArduinoChallenge,
   startArduinoPinProvisioning, commitArduinoPinProvisioning,
   getAdminStatus, getProfile,
+  onUnauthorized, RequestTimeoutError, HttpResponseError,
 } from "./api";
+import type { DeviceEnvelope } from "./api";
 import { AdminPanel } from "./AdminPanel";
 import { ProfilePanel } from "./ProfilePanel";
+import { PeerProfileDialog } from "./PeerProfileDialog";
 import { ProfileAvatar } from "./ProfileAvatar";
+import { ShareHandle } from "./ShareHandle";
+import { parseContactFragment } from "./contact-link";
+import { ContactLinkNotice } from "./ContactLinkNotice";
 import { SocialPanel } from "./SocialPanel";
+import { ServerChannelList, WorkspaceRail } from "./CommunityWorkspace";
+import { workspaceServers } from "./workspace-servers";
+import { communityAuthors } from "./community-authors";
 import { CallPanel } from "./CallPanel";
 import { selectWebArduinoPort, webArduinoChallenge } from "./web-arduino";
 import { createSecretPayload, ensureSecretGate, hasSecretGate, openSecretGate, openSecretPayload } from "./secret-gate";
+import { coversParticipants, otherParticipants, verifiedSyncDevices, verifiedReceivingDevice } from "./device-sync";
 import {
   ensureIdentity, ensureE2eeBundle, bindServerDevice, peerIdentityStatus, verifyPeerIdentity,
-  hasRatchetSession, encryptTextWithRatchet, decryptTextWithRatchet, decryptOwnSentRatchet,
+  hasRatchetSession, retireOutboundRatchetSession, encryptTextWithRatchet, decryptTextWithRatchet, decryptOwnSentRatchet,
   consumeLocalOneTimePrekey, encryptFileBytes, decryptFileBytes, bytesToBase64,
   arduinoChallenge, arduinoEnrollPin, listArduinoPorts, provisionLocalArduino, upgradeLocalArduinoKeypad, signDeviceProof, signSecretGate, verifySecretGate,
   isTauriRuntime, lockCryptoProfile, unlockCryptoProfile, clearServerDeviceBinding,
 } from "./crypto";
 import type { ArduinoKeypadConfig, ArduinoPortInfo } from "./crypto";
-import type { ChatMessage, Conversation, DeviceInfo, DeviceKey, FileMessageEnvelope, PeerIdentityStatus, Profile, Session, UserPublic, WireMessage } from "./types";
-import { clearDraft, loadDraft, loadLastConversation, saveDraft, saveLastConversation } from "./ux-storage";
+import type { ChatMessage, Conversation, DeviceKey, FileMessageEnvelope, PeerIdentityStatus, Profile, Session, UserPublic, WireMessage } from "./types";
+import { clearDraft, loadDraft, loadDraftReply, loadLastConversation, saveDraft, saveDraftReply, saveLastConversation } from "./ux-storage";
 import { checkCompatibility } from "./compatibility";
 import type { CompatibilityResult } from "./compatibility";
 import { secureRandomId } from "./secure-id";
+import { compareMessagePositions, receiptCoversMessage } from "./read-position";
+import { useVisibleRead } from "./use-visible-read";
+import { decodeReplyToken, decodeTextReply, encodeReplyToken, encodeTextReply, isReplyId, type ReplyReference } from "./message-reply";
 
-function formatTime(value:string|null){if(!value)return "";const d=new Date(value);return Number.isNaN(d.getTime())?"":d.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}
-function formatConversationTime(value:string|null){if(!value)return "";const date=new Date(value);if(Number.isNaN(date.getTime()))return "";const now=new Date(),today=new Date(now.getFullYear(),now.getMonth(),now.getDate()).getTime(),day=new Date(date.getFullYear(),date.getMonth(),date.getDate()).getTime(),difference=Math.round((today-day)/86400000);if(difference===0)return date.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});if(difference===1)return "어제";if(difference>1&&difference<7)return date.toLocaleDateString([],{weekday:"short"});return date.toLocaleDateString([],{month:"numeric",day:"numeric"})}
-function timestampCovers(watermark:string|null|undefined,value:string|null){if(!watermark||!value)return false;const a=new Date(watermark).getTime(),b=new Date(value).getTime();return Number.isFinite(a)&&Number.isFinite(b)&&a>=b}
+import { calendarDayLabel, formatConversationTime, formatTime, withinAuthorRun } from "./conversation-time";
+
+function roomDescription(room: Conversation) {
+  if (room.type === "direct") return room.peer?.username ? `@${room.peer.username}` : "개인 대화";
+  if (room.type === "channel") return room.server_name || "서버 채널";
+  return room.members?.length ? `${room.members.length}명 그룹방` : "그룹방";
+}
+
+function RoomAvatar({ room, session, label, large = false }: {
+  room: Conversation; session: Session; label: string; large?: boolean;
+}) {
+  const classes = large ? "avatar large" : "avatar";
+  if (room.type === "direct" && room.peer) {
+    return <ProfileAvatar className={classes} session={session} userId={room.peer.user_id} label={label}/>;
+  }
+  return <span aria-hidden="true" className={`${classes} room-avatar ${room.type}`}>
+    {room.type === "channel" ? "#" : room.type === "group" ? <UsersThree size={23}/> : <UserCircle size={23}/>}
+  </span>;
+}
+
+function ConversationHeading({ room, session, title, typing, onViewProfile }: {
+  room: Conversation; session: Session; title: string; typing: boolean; onViewProfile: (id: string) => void;
+}) {
+  const description = room.type === "direct" ? roomDescription(room)
+    : [roomDescription(room), room.type === "channel" && room.members?.length ? `${room.members.length}명` : null, "장치별 E2EE"].filter(Boolean).join(" · ");
+  const heading = <>
+    <RoomAvatar room={room} session={session} label={title} large/>
+    <span className="chat-title"><strong>{room.type === "channel" ? `# ${title}` : title}</strong>
+      <span className={typing ? "typing-label" : ""}>{typing ? "입력 중…" : description}</span>
+    </span>
+  </>;
+  const peer = room.type === "direct" && room.request_status === "accepted" ? room.peer : null;
+  return peer ? <button className="chat-peer-identity" type="button" aria-label="상대 프로필 보기"
+    title="상대 프로필 보기" onClick={() => onViewProfile(peer.user_id)}>{heading}</button> : heading;
+}
+
 function sessionFromAuth(p:{user_id:string;username:string;device_id:string;session_token:string}):Session{return{userId:p.user_id,username:p.username,deviceId:p.device_id,token:p.session_token}}
 function accessTokenExpiryMs(token:string):number|null{try{const part=token.split('.')[1];if(!part)return null;const normalized=part.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(part.length/4)*4,'=');const payload=JSON.parse(atob(normalized)) as {exp?:unknown};return typeof payload.exp==='number'&&Number.isFinite(payload.exp)?payload.exp*1000:null}catch{return null}}
 function safeFileName(name:string){const cleaned=name.replace(/[\\/:*?"<>|\u0000-\u001f]/g,"_").trim();return cleaned.slice(0,180)||"encrypted-file"}
 const LAST_USERNAME_KEY="akfes.last-username.v1";
+const inboxFilters = [
+  { id: "all", label: "전체" },
+  { id: "groups", label: "그룹" },
+  { id: "unread", label: "안 읽음" },
+  { id: "archived", label: "보관함" },
+] as const;
+
+const registrationFields = ["username", "password", "invite"] as const;
+type RegistrationField = typeof registrationFields[number];
+const registrationHints: Record<RegistrationField, string> = {
+  username: "영문·숫자와 점(.), 밑줄(_), 하이픈(-)을 사용할 수 있어요. 3~64자",
+  password: "10~128자로 입력하세요.",
+  invite: "이 서버의 운영자에게 받은 가입용 코드를 입력하세요.",
+};
+function registrationIssue(field: RegistrationField, value: string): string {
+  if (field === "username") {
+    const username = value.trim();
+    if (!username) return "사용할 아이디를 입력하세요.";
+    if (username.length < 3 || username.length > 64) return "아이디 길이를 3~64자로 맞춰 주세요.";
+    if (!/^[A-Za-z0-9_.-]+$/.test(username)) return "아이디에는 영문·숫자와 점(.), 밑줄(_), 하이픈(-)만 사용할 수 있어요.";
+  } else if (field === "password") {
+    if (!value) return "사용할 비밀번호를 입력하세요.";
+    const length = Array.from(value).length;
+    if (length < 10 || length > 128) return "비밀번호 길이를 10~128자로 맞춰 주세요.";
+    if (new TextEncoder().encode(value).length > 256) return "한글이나 이모지가 많아 비밀번호가 256바이트를 넘었어요. 조금 줄여 주세요.";
+  } else {
+    const length = Array.from(value.trim()).length;
+    if (!length) return "운영자에게 받은 초대 코드를 입력하세요.";
+    if (length < 16 || length > 256) return "초대 코드의 길이가 맞지 않아요. 받은 코드 전체를 복사해 붙여넣으세요.";
+  }
+  return "";
+}
 function loadLastUsername(){try{return localStorage.getItem(LAST_USERNAME_KEY)?.slice(0,64)??""}catch{return ""}}
 function saveLastUsername(username:string,remember:boolean){try{if(remember)localStorage.setItem(LAST_USERNAME_KEY,username.trim().toLowerCase());else localStorage.removeItem(LAST_USERNAME_KEY)}catch{}}
 function showSystemNotification(title:string,body:string){try{if("Notification" in window&&Notification.permission==="granted")new Notification(title,{body})}catch{/* OS/browser notification integration is optional */}}
 function friendlyError(error:unknown){const message=String(error).replace(/^Error:\s*/,"");if(message.includes("additionalData")||message.includes("BufferSource"))return "브라우저 암호화 입력 형식이 맞지 않습니다. 페이지를 새로고침한 뒤 다시 시도하세요.";if(message.includes("Failed to fetch"))return "서버에 연결하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도하세요.";if(message.length>220)return `${message.slice(0,220)}…`;return message}
-function parseFileEnvelope(value:string):FileMessageEnvelope|undefined{try{const v=JSON.parse(value) as Partial<FileMessageEnvelope>;if(v.kind!=="file"||typeof v.fileId!=="string"||typeof v.fileName!=="string"||typeof v.fileKey!=="string"||typeof v.fileNonce!=="string"||typeof v.sha256!=="string"||typeof v.size!=="number")return undefined;return{kind:"file",fileId:v.fileId,fileName:safeFileName(v.fileName),mimeType:typeof v.mimeType==="string"?v.mimeType:"application/octet-stream",size:v.size,sha256:v.sha256,fileKey:v.fileKey,fileNonce:v.fileNonce}}catch{return undefined}}
-function deviceStatusLabel(status:string){if(status==="approved")return "승인됨";if(status==="pending")return "승인 대기";if(status==="revoked")return "폐기됨";return status}
+function parseFileEnvelope(value: string): FileMessageEnvelope & { akfesReply?: unknown } {
+  const file = JSON.parse(value) as Partial<FileMessageEnvelope> & { akfesReply?: unknown };
+  if (file?.kind !== "file" || typeof file.fileId !== "string" || typeof file.fileName !== "string"
+      || typeof file.fileKey !== "string" || typeof file.fileNonce !== "string"
+      || typeof file.sha256 !== "string" || typeof file.size !== "number") throw new Error("파일 정보를 읽을 수 없습니다.");
+  return { kind: "file", fileId: file.fileId, fileName: safeFileName(file.fileName),
+    mimeType: typeof file.mimeType === "string" ? file.mimeType : "application/octet-stream", size: file.size,
+    sha256: file.sha256, fileKey: file.fileKey, fileNonce: file.fileNonce, akfesReply: file.akfesReply };
+}
 type KeypadPreferences={columns:3|4;rowPins:string;columnPins:string;keymap:string;clearKey:string;confirmKey:string};
+
+function messageKey(senderId: string, logicalId: string): string {
+  return senderId.toLowerCase() + ":" + logicalId.toLowerCase();
+}
+
+function rowKey(message: WireMessage): string {
+  return messageKey(message.sender_device_id, message.logical_message_id);
+}
+
+function canQuote(message: ChatMessage): boolean {
+  return isReplyId(message.sender_device_id) && isReplyId(message.logical_message_id)
+    && !message.decryptError && !message.secretLocked && (message.message_type === "text"
+    || (message.message_type === "file" && Boolean(message.fileEnvelope)));
+}
+
+function ReplySummary({ author, message, id }: { author: string; message: ChatMessage; id?: string }) {
+  const preview = message.fileEnvelope ? `파일 · ${message.fileEnvelope.fileName}` : message.plaintext;
+  return <span className="reply-summary" id={id}><strong>{author}에게 답장</strong>
+    <small>{Array.from(preview.slice(0, 280)).slice(0, 140).join("").replace(/\s+/g, " ")}</small></span>;
+}
+type DeliveryAttempt = {
+  id: string;
+  envelopes: DeviceEnvelope[];
+  recipients: Map<string, { owner: string; identity: string; device: string | null }>;
+  draft: string;
+  replyKey: string | null;
+  attachmentId: symbol | null;
+  secret: boolean;
+};
+const MAX_PENDING_DELIVERIES = 8;
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+type DraftFile = { id: symbol; file: File; secret: boolean };
+type DraftFiles = Map<string, DraftFile>;
+
+function withoutDraftFiles(files: DraftFiles, remove: (id: string, entry: DraftFile) => boolean): DraftFiles {
+  let updated = files;
+  for (const [id, entry] of files) {
+    if (!remove(id, entry)) continue;
+    if (updated === files) updated = new Map(files);
+    updated.delete(id);
+  }
+  return updated;
+}
+
+function attachmentSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const mib = bytes >= 1024 * 1024;
+  const value = bytes / (mib ? 1024 * 1024 : 1024);
+  return `${value.toLocaleString("ko-KR", { maximumFractionDigits: 1 })} ${mib ? "MiB" : "KiB"}`;
+}
+
+function uncertainSendError(error: unknown): boolean {
+  return error instanceof RequestTimeoutError || error instanceof TypeError || error instanceof SyntaxError
+    || (error instanceof HttpResponseError && (error.status >= 500 || error.status === 408 || error.status === 409));
+}
+
+function confirmedSend(messages: WireMessage[], attempt: DeliveryAttempt, conversationId: string, senderDeviceId: string): WireMessage {
+  const expected = new Map(attempt.envelopes.map(envelope => [envelope.recipient_device_id, envelope]));
+  if (Array.isArray(messages) && messages.length === expected.size && messages.every(message => {
+    const recipient = message?.recipient_device_id;
+    const envelope = recipient ? expected.get(recipient) : undefined;
+    if (!envelope || message.logical_message_id !== attempt.id || message.conversation_id !== conversationId
+      || message.sender_device_id !== senderDeviceId || message.message_type !== envelope.message_type
+      || message.ratchet_session_id !== envelope.ratchet_session_id || message.message_number !== envelope.message_number
+      || message.ciphertext !== envelope.ciphertext || message.nonce !== envelope.nonce) return false;
+    expected.delete(envelope.recipient_device_id);
+    return true;
+  })) return messages[0];
+  throw new SyntaxError("서버가 전송 확인 정보를 반환하지 않았습니다.");
+}
+
+async function retireNewOutboundSessions(conversationId: string, envelopes: DeviceEnvelope[], session: Session) {
+  for (const envelope of envelopes) {
+    if (!envelope.ephemeral_public_key) continue;
+    await retireOutboundRatchetSession({ username: session.username, conversationId, localDeviceId: session.deviceId,
+      remoteDeviceId: envelope.recipient_device_id, sessionId: envelope.ratchet_session_id });
+  }
+}
 const defaultKeypadPreferences:KeypadPreferences={columns:3,rowPins:"2,3,4,5",columnPins:"6,7,8",keymap:"123456789*0#",clearKey:"*",confirmKey:"#"};
 function loadKeypadPreferences():KeypadPreferences{try{const saved=JSON.parse(localStorage.getItem("akfes.keypad.preferences.v1")||"null") as Partial<KeypadPreferences>|null;if(saved&&(saved.columns===3||saved.columns===4)&&typeof saved.rowPins==="string"&&typeof saved.columnPins==="string"&&typeof saved.keymap==="string"&&typeof saved.clearKey==="string"&&typeof saved.confirmKey==="string")return{columns:saved.columns,rowPins:saved.rowPins,columnPins:saved.columnPins,keymap:saved.keymap,clearKey:saved.clearKey,confirmKey:saved.confirmKey}}catch{}return defaultKeypadPreferences}
 
+function readContactIntent(openedWhileSignedIn: boolean) {
+  const hash = window.location.hash;
+  const contact = parseContactFragment(hash);
+  return contact ? {...contact, hash, openedWhileSignedIn} : null;
+}
+
 function App(){
-  const desktop=isTauriRuntime();
+  const desktop = isTauriRuntime() && !isAndroidApp;
+  const deviceName = isAndroidApp ? "AKFES Android" : desktop ? "AKFES Desktop" : "AKFES Web";
+  const localDesktop=useContext(LocalDesktopContext);
+  const macKeyboard = localDesktop.local || (/^Mac/.test(navigator.platform) && navigator.maxTouchPoints < 2);
+  const searchShortcut = macKeyboard ? "⌘K" : "Ctrl+K";
+  const messageSearchShortcut = macKeyboard ? "⌘F" : "Ctrl+F";
   const [compatibility,setCompatibility]=useState<CompatibilityResult|null>(null);
-  const [session,setSession]=useState<Session|null>(null); // Access tokens are intentionally memory-only.
+  const [session, setRenderedSession] = useState<Session | null>(null);
+  const activeSession = useRef<Session | null>(null); // Access tokens are intentionally memory-only.
+  const sessionEpoch = useRef(0);
+  const [draftFiles, setDraftFiles] = useState<DraftFiles>(() => new Map());
+  const socialBusy=useRef(false);
+  const pendingLogout = useRef<Promise<void> | null>(null);
+  const setSession = useCallback((next: Session | null) => {
+    const previous = activeSession.current;
+    if (previous?.userId !== next?.userId || previous?.deviceId !== next?.deviceId) {
+      sessionEpoch.current += 1;
+      setDraftFiles(new Map());
+    }
+    activeSession.current = next;
+    setRenderedSession(next);
+  }, []);
+  const androidConnection = useAndroidConnection(!session);
   const [privacyPreferences,setPrivacyPreferences]=useState<Pick<Profile,"share_typing_indicators">>({share_typing_indicators:true});
   const [authMode,setAuthMode]=useState<"login"|"register">("login");
-  const [username,setUsername]=useState(()=>loadLastUsername());const [password,setPassword]=useState("");const [inviteCode,setInviteCode]=useState("");
+  const [username,setUsername]=useState(()=>loadLastUsername());const [password,setPassword]=useState("");const [inviteCode,setInviteCode]=useState(localDesktop.inviteCode);
+  const [checkedFields, setCheckedFields] = useState<Partial<Record<RegistrationField, boolean>>>({});
+  const [registrationFeedback, setRegistrationFeedback] = useState("");
   const [rememberUsername,setRememberUsername]=useState(()=>Boolean(loadLastUsername()));const [showPassword,setShowPassword]=useState(false);
   const [serverUrl,setServerUrl]=useState(apiBase());const [busy,setBusy]=useState(false);const [notice,setNotice]=useState("");
   useEffect(()=>{if(!notice)return;const timer=window.setTimeout(()=>setNotice(current=>current===notice?"":current),6000);return()=>window.clearTimeout(timer)},[notice]);
@@ -62,7 +259,17 @@ function App(){
   useEffect(()=>{const viewport=window.visualViewport;let frame=0;const apply=()=>{frame=0;document.documentElement.style.setProperty("--akfes-viewport-height",`${Math.round(viewport?.height??window.innerHeight)}px`)};const schedule=()=>{if(!frame)frame=requestAnimationFrame(apply)};apply();viewport?.addEventListener("resize",schedule);viewport?.addEventListener("scroll",schedule);window.addEventListener("resize",schedule);window.addEventListener("orientationchange",schedule);return()=>{if(frame)cancelAnimationFrame(frame);viewport?.removeEventListener("resize",schedule);viewport?.removeEventListener("scroll",schedule);window.removeEventListener("resize",schedule);window.removeEventListener("orientationchange",schedule);document.documentElement.style.removeProperty("--akfes-viewport-height")}},[]);
   const [approvalRequired,setApprovalRequired]=useState(false);const [bootstrapRequired,setBootstrapRequired]=useState(false);const [arduinoSetupRequired,setArduinoSetupRequired]=useState(false);
   const [conversations,setConversations]=useState<Conversation[]>([]);const [selected,setSelected]=useState<Conversation|null>(null);
-  const [conversationView,setConversationView]=useState<"all"|"unread"|"archived">("all");const [sendState,setSendState]=useState<"idle"|"encrypting"|"uploading"|"sending"|"failed">("idle");
+  const [workspaceId, setWorkspaceId] = useState<string | null>(null);
+  const lastServerChannels = useRef(new Map<string, string>());
+  const newlyCreatedServer = useRef<string | null>(null);
+  const [socialEntry, setSocialEntry] = useState<{
+    section?: "groups" | "servers"; serverId?: string; action?: "create-channel";
+  }>({});
+  const [conversationView,setConversationView]=useState<(typeof inboxFilters)[number]["id"]>("all");const [sendState,setSendState]=useState<"idle"|"encrypting"|"uploading"|"sending"|"failed">("idle");
+  const [deliveryAttempts, setDeliveryAttempts] = useState<Map<string, DeliveryAttempt>>(() => new Map());
+  const [deliveryAction, setDeliveryAction] = useState<"check" | "retry" | null>(null);
+  const [forgetDeliveryPrompt, setForgetDeliveryPrompt] = useState<string | null>(null);
+  const deliveryOperation = useRef<symbol | null>(null);
   const [notificationPermission,setNotificationPermission]=useState<NotificationPermission>(()=>typeof Notification==="undefined"?"denied":Notification.permission);
   const [showMainMenu,setShowMainMenu]=useState(false);const [showChatMenu,setShowChatMenu]=useState(false);const [showMessageSearch,setShowMessageSearch]=useState(false);const [showComposerOptions,setShowComposerOptions]=useState(false);
   const [peerKeys,setPeerKeys]=useState<DeviceKey[]>([]);const [ownKeys,setOwnKeys]=useState<DeviceKey[]>([]);const [peerTrust,setPeerTrust]=useState<Record<string,PeerIdentityStatus>>({});
@@ -70,30 +277,124 @@ function App(){
   const [peerLoadState,setPeerLoadState]=useState<"idle"|"loading"|"ready"|"error">("idle");
   const [peerLoadError,setPeerLoadError]=useState("");
   const selectedRequestRef=useRef(0);
+  const selectedId = useRef<string | null>(null);
+  const [keyConversationId, setKeyConversationId] = useState<string | null>(null);
+  const listRequest = useRef(0);
+  const olderRequest = useRef<symbol | null>(null);
+  const historyPaged = useRef(false);
+  const searchRequest = useRef<AbortController | null>(null);
   const conversationsRef=useRef<Conversation[]>([]);
-  const wsRef=useRef<WebSocket|null>(null);const typingSentRef=useRef<string|null>(null);const typingLastSentRef=useRef(0);const typingStopTimerRef=useRef<number|undefined>();const peerTypingTimerRef=useRef<number|undefined>();const messageSyncTimerRef=useRef<number|undefined>();const lastMarkedReadRef=useRef<string|null>(null);
+  const wsRef=useRef<WebSocket|null>(null);const typingSentRef=useRef<string|null>(null);const typingLastSentRef=useRef(0);const typingStopTimerRef=useRef<number|undefined>();const peerTypingTimerRef=useRef<number|undefined>();const messageSyncTimerRef=useRef<number|undefined>();
   const messageListRef=useRef<HTMLDivElement|null>(null);const messageListNearBottomRef=useRef(true);const searchInputRef=useRef<HTMLInputElement|null>(null);const composerInputRef=useRef<HTMLTextAreaElement|null>(null);const restoredConversationRef=useRef(false);
-  const [messages,setMessages]=useState<ChatMessage[]>([]);const [draft,setDraft]=useState("");const [selectedFile,setSelectedFile]=useState<File|null>(null);
+  const [messages,setMessages]=useState<ChatMessage[]>([]);const [draft,setDraft]=useState("");
+  const [draftReplyKey, setDraftReplyKey] = useState<string | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<{ conversation: string; messageId: string } | null>(null);
   const [messagesHasMore,setMessagesHasMore]=useState(false);const [loadingOlderMessages,setLoadingOlderMessages]=useState(false);
   const [peerTypingConversation,setPeerTypingConversation]=useState<string|null>(null);
   const [messageSearch,setMessageSearch]=useState("");
+  const messageSearchField = useRef<HTMLInputElement>(null);
+  const messageSearchTrigger = useRef<HTMLButtonElement>(null);
+  const closeMessageSearch = useCallback(() => {
+    setShowMessageSearch(false);
+    setMessageSearch("");
+    messageSearchTrigger.current?.focus({ preventScroll: true });
+  }, []);
   const [secretSend,setSecretSend]=useState(false);const [secretAccessUntil,setSecretAccessUntil]=useState(0);
   const [secretGatePrivate,setSecretGatePrivate]=useState("");const [secretGatePublic,setSecretGatePublic]=useState("");
   const [secretPreview,setSecretPreview]=useState<{url:string;name:string;mime:string}|null>(null);
-  const [search,setSearch]=useState("");const [searchResults,setSearchResults]=useState<UserPublic[]>([]);const [searchAttempted,setSearchAttempted]=useState(false);const [wsState,setWsState]=useState<"offline"|"connecting"|"online">("offline");
+  const [search, setSearch] = useState("");
+  const [contactIntent, setContactIntent] = useState(() => readContactIntent(false));
+  const [returnRoomId, setReturnRoomId] = useState<string | null>(null);
+  const directoryRevision = useRef(0);
+  const [inboxLoadState, setInboxLoadState] = useState<"loading" | "ready" | "error">("loading");
+  const [openingPeer, setOpeningPeer] = useState<string | null>(null);
+  const [searchResults, setSearchResults] = useState<UserPublic[]>([]);
+  const [userSearchState, setUserSearchState] = useState<"idle" | "loading" | "complete" | "error" | "limited" | "invalid">("idle");
+  const [wsState,setWsState]=useState<"offline"|"connecting"|"online">("offline");
   const [wsRetryNonce,setWsRetryNonce]=useState(0);const [showJumpToLatest,setShowJumpToLatest]=useState(false);
-  const [syncVersion,setSyncVersion]=useState(0);const [devices,setDevices]=useState<DeviceInfo[]>([]);const [showDevices,setShowDevices]=useState(false);
+  const [syncVersion,setSyncVersion]=useState(0);const [showDevices,setShowDevices]=useState(false);
   const [arduinoPort,setArduinoPort]=useState("");const [arduinoPorts,setArduinoPorts]=useState<ArduinoPortInfo[]>([]);const [arduinoDetecting,setArduinoDetecting]=useState(false);const [arduinoBusy,setArduinoBusy]=useState(false);const [arduinoStatus,setArduinoStatus]=useState("미인증");
   const [keypadColumns,setKeypadColumns]=useState<3|4>(()=>loadKeypadPreferences().columns);const [keypadRowPins,setKeypadRowPins]=useState(()=>loadKeypadPreferences().rowPins);const [keypadColumnPins,setKeypadColumnPins]=useState(()=>loadKeypadPreferences().columnPins);
   const [keypadKeymap,setKeypadKeymap]=useState(()=>loadKeypadPreferences().keymap);const [keypadClearKey,setKeypadClearKey]=useState(()=>loadKeypadPreferences().clearKey);const [keypadConfirmKey,setKeypadConfirmKey]=useState(()=>loadKeypadPreferences().confirmKey);
   const [revokedBindingDetected,setRevokedBindingDetected]=useState(false);
   const [approvalCode,setApprovalCode]=useState("");
+  const [trustedApproval, setTrustedApproval] = useState(false);
   const [showArduino,setShowArduino]=useState(false);
   const [showPeerSecurity,setShowPeerSecurity]=useState(false);
+  const [securityViewMode,setSecurityViewMode]=useState<"general"|"security">(()=>localStorage.getItem("akfes.protection.view")==="security"?"security":"general");
+  const chooseSecurityView=(mode:"general"|"security")=>{setSecurityViewMode(mode);localStorage.setItem("akfes.protection.view",mode)};
   const [verification,setVerification]=useState<{key:DeviceKey;userId:string;safetyNumber:string}|null>(null);
   const [verificationInput,setVerificationInput]=useState("");
   const [verificationError,setVerificationError]=useState("");
-  useEffect(()=>{const expire=()=>{if(!session)return;lockCryptoProfile();setSession(null);setSelected(null);setMessages([]);setNotice("세션이 만료되었거나 폐기되었습니다. 다시 로그인하세요.")};window.addEventListener("akfes:session-expired",expire);return()=>window.removeEventListener("akfes:session-expired",expire)},[session]);
+  const endSession = useCallback((message: string) => {
+    lockCryptoProfile();
+    setSession(null);
+    setAuthMode("login");
+    setCheckedFields({});
+    setRegistrationFeedback("");
+    setUsername(loadLastUsername());
+    setPassword("");
+    setShowPassword(false);
+    setInviteCode(localDesktop.inviteCode);
+    setRevokedBindingDetected(false);
+    socialBusy.current=false;
+    selectedId.current = null;
+    selectedRequestRef.current += 1;
+    listRequest.current += 1;
+    searchRequest.current?.abort();
+    searchRequest.current = null;
+    restoredConversationRef.current = false;
+    setConversations([]);
+    setWorkspaceId(null);
+    setSocialEntry({});
+    setConversationView("all");
+    lastServerChannels.current.clear();
+    newlyCreatedServer.current = null;
+    setInboxLoadState("loading");
+    setOpeningPeer(null);
+    setSelected(null);
+    setMessages([]);
+    setKeyConversationId(null);
+    setDraft("");
+    setDraftReplyKey(null);
+    setJumpTarget(null);
+    setSearch("");
+    setSearchResults([]);
+    setContactIntent(null);
+    setReturnRoomId(null);
+    if (parseContactFragment(window.location.hash)) {
+      history.replaceState(history.state, "", window.location.pathname + window.location.search);
+    }
+    setUserSearchState("idle");
+    setShowMessageSearch(false);
+    setMessageSearch("");
+    setApprovalRequired(false);
+    setBootstrapRequired(false);
+    setArduinoSetupRequired(false);
+    setApprovalCode("");
+    setTrustedApproval(false);
+    setShowMainMenu(false);
+    setShowChatMenu(false);
+    setShowDevices(false);
+    setShowArduino(false);
+    setShowProfile(false);
+    setShowSocial(false);
+    setPeerProfileId(null);
+    setBusy(false);
+    setSendState("idle");
+    deliveryOperation.current = null;
+    setDeliveryAttempts(new Map());
+    setDeliveryAction(null);
+    setForgetDeliveryPrompt(null);
+    setWsState("offline");
+    setNotice(message);
+  }, [setSession, localDesktop.inviteCode]);
+  const expireSession = useCallback((token: string) => {
+    if (activeSession.current?.token === token) endSession(approvalRequired
+      ? "장치 승인 상태를 확인하려면 다시 로그인하세요."
+      : "세션이 만료되었거나 폐기되었습니다. 다시 로그인하세요.");
+  }, [endSession, approvalRequired]);
+  useEffect(() => onUnauthorized(expireSession), [expireSession]);
   useEffect(()=>{
     if(!session||approvalRequired){setPrivacyPreferences({share_typing_indicators:true});return}
     let active=true;
@@ -107,23 +408,55 @@ function App(){
     if(!session||approvalRequired)return;
     let stopped=false;let timer:number|undefined;
     const schedule=(delay:number)=>{if(!stopped)timer=window.setTimeout(renew,delay)};
-    const renew=async()=>{try{const payload=await refreshSession(session);if(stopped)return;setSession(current=>current&&current.userId===payload.user_id&&current.deviceId===payload.device_id?{...current,token:payload.session_token}:current);setArduinoSetupRequired(Boolean(payload.arduino_setup_required))}catch(e){if(stopped)return;const expires=accessTokenExpiryMs(session.token);if(expires&&expires>Date.now()+90_000){setNotice(`세션 갱신을 잠시 후 다시 시도합니다: ${String(e)}`);schedule(60_000)}}};
+    const renew=async()=>{try{const payload=await refreshSession(session);if(stopped)return;if(activeSession.current?.token!==session.token||payload.user_id!==session.userId||payload.device_id!==session.deviceId)return;setSession({...session,token:payload.session_token});setArduinoSetupRequired(Boolean(payload.arduino_setup_required))}catch(e){if(stopped)return;const expires=accessTokenExpiryMs(session.token);if(expires&&expires>Date.now()+90_000){setNotice(`세션 갱신을 잠시 후 다시 시도합니다: ${String(e)}`);schedule(60_000)}}};
     const expires=accessTokenExpiryMs(session.token);schedule(expires?Math.max(30_000,expires-Date.now()-5*60_000):10*60_000);
     return()=>{stopped=true;if(timer)clearTimeout(timer)};
-  },[session?.token,session?.userId,session?.deviceId,approvalRequired]);
+  },[session,approvalRequired,setSession]);
   const [verificationBusy,setVerificationBusy]=useState(false);
-  useEffect(()=>{selectedRequestRef.current+=1;setPeerKeys([]);setOwnKeys([]);setPeerTrust({});setPeerKeyOwners({});setPeerLoadState("idle");setPeerLoadError("");setMessages([]);setMessagesHasMore(false);setVerification(null);setShowPeerSecurity(false);setShowComposerOptions(false);setSelectedFile(null);setSecretAccessUntil(0);setSecretGatePrivate("");setSecretPreview(p=>{if(p)URL.revokeObjectURL(p.url);return null})},[selected?.conversation_id,session?.deviceId]);
-  const [showProfile,setShowProfile]=useState(false);const [adminMode,setAdminMode]=useState(()=>window.location.pathname==="/admin");const [isAdmin,setIsAdmin]=useState(false);const [adminChecked,setAdminChecked]=useState(false);
+  useEffect(()=>{selectedRequestRef.current+=1;olderRequest.current=null;historyPaged.current=false;setLoadingOlderMessages(false);setKeyConversationId(null);setPeerKeys([]);setOwnKeys([]);setPeerTrust({});setPeerKeyOwners({});setPeerLoadState("idle");setPeerLoadError("");setMessages([]);setMessagesHasMore(false);setVerification(null);setShowPeerSecurity(false);setShowComposerOptions(false);setSecretAccessUntil(0);setSecretGatePrivate("");setSecretPreview(p=>{if(p)URL.revokeObjectURL(p.url);return null})},[selected?.conversation_id,session?.deviceId]);
+  const [showProfile,setShowProfile]=useState(false);
+  const [adminMode,setAdminMode]=useState(()=>window.location.pathname==="/admin");
+  const [adminAccess,setAdminAccess]=useState<{ userId: string; deviceId: string; state: "allowed" | "denied" | "unavailable" } | null>(null);
+  const [adminCheckRevision,setAdminCheckRevision]=useState(0);
+  const adminAccessState = session && adminAccess?.userId === session.userId && adminAccess.deviceId === session.deviceId
+    ? adminAccess.state : "checking";
+  const isAdmin = adminAccessState === "allowed";
+  const [peerProfileId, setPeerProfileId] = useState<string | null>(null);
   const [showSocial,setShowSocial]=useState(false);
 
+  useAndroidBack(() => {
+    if (document.querySelector(".call-overlay")) return true;
+    if (verification) {
+      if (!verificationBusy) setVerification(null);
+      return true;
+    }
+    if (peerProfileId) { setPeerProfileId(null); return true; }
+    if (showPeerSecurity) { setShowPeerSecurity(false); return true; }
+    if (showProfile) { setShowProfile(false); return true; }
+    if (showSocial) {
+      const confirmation = document.querySelector<HTMLDialogElement>(".community-removal[open]");
+      if (confirmation) confirmation.dispatchEvent(new Event("cancel", {cancelable: true}));
+      else if (!socialBusy.current) setShowSocial(false);
+      return true;
+    }
+    if (showDevices) { setShowDevices(false); return true; }
+    if (adminMode) { history.replaceState(null, "", "/"); setAdminMode(false); return true; }
+    if (showMainMenu || showChatMenu) { setShowMainMenu(false); setShowChatMenu(false); return true; }
+    if (showMessageSearch) { closeMessageSearch(); return true; }
+    if (busy) return true;
+    if (selected) { chooseConversation(null); return true; }
+    if (workspaceId) { setWorkspaceId(null); newlyCreatedServer.current = null; return true; }
+    return false;
+  });
+
   const refreshArduinoPorts=useCallback(async()=>{setArduinoDetecting(true);try{const found=await listArduinoPorts();const supported=found.filter(item=>item.supported);setArduinoPorts(found);setArduinoPort(current=>supported.some(item=>item.port===current)?current:(supported.length===1?supported[0].port:""));if(found.length===0)setArduinoStatus("연결된 Arduino를 찾지 못했습니다.");else if(supported.length===0)setArduinoStatus("자동 업로드를 지원하는 Arduino를 찾지 못했습니다.");else if(supported.length===1)setArduinoStatus(`${supported[0].label} 자동 선택`);else setArduinoStatus("지원되는 Arduino가 여러 대입니다. 다른 Arduino를 분리한 뒤 다시 찾으세요.")}catch(e){setArduinoStatus(`Arduino 검색 실패: ${String(e)}`)}finally{setArduinoDetecting(false)}},[]);
-  useEffect(()=>{if(approvalRequired||arduinoSetupRequired)void refreshArduinoPorts()},[approvalRequired,arduinoSetupRequired,refreshArduinoPorts]);
-  useEffect(()=>{if(!secretAccessUntil)return;const remaining=Math.max(0,secretAccessUntil-Date.now());const timer=window.setTimeout(()=>{setSecretAccessUntil(0);setSecretGatePrivate("");setMessages(current=>current.map(m=>m.message_type==="secret_text"||m.message_type==="secret_file"?{...m,plaintext:"비밀 내용 · Arduino PIN 승인 후 열기",fileEnvelope:undefined}:m));setSecretPreview(p=>{if(p)URL.revokeObjectURL(p.url);return null});setNotice("비밀 내용 열람 시간이 만료되었습니다.")},remaining);return()=>clearTimeout(timer)},[secretAccessUntil]);
+  useEffect(()=>{if(desktop && approvalRequired && bootstrapRequired)void refreshArduinoPorts()},[desktop,approvalRequired,bootstrapRequired,refreshArduinoPorts]);
+  useEffect(()=>{if(!secretAccessUntil)return;const remaining=Math.max(0,secretAccessUntil-Date.now());const timer=window.setTimeout(()=>{setSecretAccessUntil(0);setSecretGatePrivate("");setMessages(current=>current.map(m=>m.message_type==="secret_text"||m.message_type==="secret_file"?{...m,plaintext:"비밀 내용 · Arduino PIN 승인 후 열기",secretLocked:true,fileEnvelope:undefined}:m));setSecretPreview(p=>{if(p)URL.revokeObjectURL(p.url);return null});setNotice("비밀 내용 열람 시간이 만료되었습니다.")},remaining);return()=>clearTimeout(timer)},[secretAccessUntil]);
   useEffect(()=>{
     if(!secretAccessUntil&&!secretPreview)return;
     const lockSecretContent=(reason:string)=>{
       setSecretAccessUntil(0);setSecretGatePrivate("");
-      setMessages(current=>current.map(m=>m.message_type==="secret_text"||m.message_type==="secret_file"?{...m,plaintext:"비밀 내용 · Arduino PIN 승인 후 열기",fileEnvelope:undefined}:m));
+      setMessages(current=>current.map(m=>m.message_type==="secret_text"||m.message_type==="secret_file"?{...m,plaintext:"비밀 내용 · Arduino PIN 승인 후 열기",secretLocked:true,fileEnvelope:undefined}:m));
       setSecretPreview(p=>{if(p)URL.revokeObjectURL(p.url);return null});
       setNotice(reason);
     };
@@ -136,120 +469,456 @@ function App(){
     return()=>{document.removeEventListener("visibilitychange",onVisibility);window.removeEventListener("blur",onBlur);window.removeEventListener("pagehide",onBlur);window.removeEventListener("beforeprint",onBeforePrint);document.removeEventListener("copy",blockSensitiveAction);document.removeEventListener("cut",blockSensitiveAction);document.removeEventListener("contextmenu",blockSensitiveAction);document.removeEventListener("dragstart",blockSensitiveAction)};
   },[secretAccessUntil,secretPreview]);
   useEffect(()=>{try{localStorage.setItem("akfes.keypad.preferences.v1",JSON.stringify({columns:keypadColumns,rowPins:keypadRowPins,columnPins:keypadColumnPins,keymap:keypadKeymap,clearKey:keypadClearKey,confirmKey:keypadConfirmKey}))}catch{}},[keypadColumns,keypadRowPins,keypadColumnPins,keypadKeymap,keypadClearKey,keypadConfirmKey]);
-  useEffect(()=>{if(!session||approvalRequired){setIsAdmin(false);setAdminChecked(false);return}setAdminChecked(false);void getAdminStatus(session).then(()=>setIsAdmin(true)).catch(()=>setIsAdmin(false)).finally(()=>setAdminChecked(true))},[session,approvalRequired]);
+  useEffect(() => {
+    if (!session || approvalRequired) { setAdminAccess(null); return; }
+    const controller = new AbortController();
+    const setAccess = (state: "allowed" | "denied" | "unavailable") => {
+      if (controller.signal.aborted) return;
+      setAdminAccess(current => state === "unavailable" && current?.userId === session.userId && current.deviceId === session.deviceId
+        ? current : { userId: session.userId, deviceId: session.deviceId, state });
+    };
+    void getAdminStatus(session, controller.signal).then(status => setAccess(status.is_admin ? "allowed" : "denied"), error => {
+      setAccess(error instanceof HttpResponseError && error.status === 403 ? "denied" : "unavailable");
+    });
+    return () => controller.abort();
+  }, [session, approvalRequired, adminCheckRevision]);
 
   const securePeerKeys=useMemo(()=>peerKeys.filter(k=>Boolean(k.device_public_key&&k.device_key_signature&&k.signed_prekey)),[peerKeys]);
-  const allPeerDevicesVerified=peerLoadState==="ready" && securePeerKeys.length>0 && securePeerKeys.every(k=>peerTrust[k.device_id]?.status==="verified") && securePeerKeys.length===peerKeys.length;
+  const keysMatchConversation = selected !== null && selected.conversation_id === keyConversationId;
+  const remoteUsers=useMemo(()=>selected&&session?otherParticipants(selected,session.userId):[],[selected,session]);
+  const rosterCovered=keysMatchConversation && coversParticipants(remoteUsers,peerKeys,peerKeyOwners);
+  const allPeerDevicesVerified=rosterCovered && !peerLoadError && peerLoadState==="ready" && securePeerKeys.length>0 && securePeerKeys.every(k=>peerTrust[k.device_id]?.status==="verified") && securePeerKeys.length===peerKeys.length;
   // A background refresh must not freeze an already established ordinary chat.
   // Keep using the pinned, unchanged bundle while it is being revalidated; an
   // actual refresh error or identity change still fails closed.  Secret chat
   // and calls continue to require the fully refreshed `allPeerDevicesVerified`.
-  const peerKeysStable=(peerLoadState==="ready"||peerLoadState==="loading") && securePeerKeys.length>0 && securePeerKeys.length===peerKeys.length && securePeerKeys.every(k=>peerTrust[k.device_id]?.status!=="changed");
+  const peerKeysStable=rosterCovered && !peerLoadError && (peerLoadState==="ready"||peerLoadState==="loading") && securePeerKeys.length>0 && securePeerKeys.length===peerKeys.length && securePeerKeys.every(k=>peerTrust[k.device_id]?.status==="verified");
   const conversationAccepted=selected?.request_status==="accepted";
-  const deferredConversationSearch=useDeferredValue(search.trim().toLocaleLowerCase());
-  const visibleConversations=useMemo(()=>conversations.filter(c=>conversationView==="archived"?c.archived:!c.archived).filter(c=>conversationView!=="unread"||c.unread_count>0).filter(c=>{if(!deferredConversationSearch)return true;const label=c.type==="direct"?`${c.peer?.nickname??""} ${c.peer?.username??""}`:`${c.title??""} ${c.type}`;return label.toLocaleLowerCase().includes(deferredConversationSearch)}).sort((a,b)=>Number(Boolean(b.pinned))-Number(Boolean(a.pinned))||(b.last_message?.created_at??"").localeCompare(a.last_message?.created_at??"")),[conversations,conversationView,deferredConversationSearch]);
+  const fileDraft = selected && draftFiles.get(selected.conversation_id);
+  const selectedAttachment = conversationAccepted && fileDraft?.secret === secretSend ? fileDraft : null;
+  const selectedFile = selectedAttachment?.file ?? null;
+  const pendingDelivery = selected ? deliveryAttempts.get(selected.conversation_id) : undefined;
+  const attachmentTooLarge = Boolean(selectedFile && selectedFile.size > MAX_ATTACHMENT_BYTES);
+  const attachmentLocked = busy || Boolean(pendingDelivery) || !conversationAccepted;
+  const searchHandle = search.trim().replace(/^@/, "");
+  const deferredConversationSearch = useDeferredValue(searchHandle.toLocaleLowerCase());
+  const servers = useMemo(() => workspaceServers(conversations, session?.userId), [conversations, session?.userId]);
+  const activeServer = servers.find(server => server.server_id === workspaceId);
+  const unreadByServer = useMemo(() => new Map(servers.map(server => [server.server_id,
+    server.channels.reduce((total, room) => total + (room.muted ? 0 : room.unread_count || 0), 0)])), [servers]);
+  const visibleConversations = useMemo(() => conversations.filter(room => {
+    if (conversationView === "archived" ? !room.archived : room.archived) return false;
+    if (conversationView === "groups" && room.type !== "group") return false;
+    if (conversationView === "unread" && !(room.unread_count > 0)) return false;
+    if (!deferredConversationSearch) return true;
+    const label = room.type === "direct" ? `${room.peer?.nickname ?? ""} ${room.peer?.username ?? ""}`
+      : `${room.title ?? ""} ${room.server_name ?? ""} ${room.type}`;
+    return label.toLocaleLowerCase().includes(deferredConversationSearch);
+  }).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
+    || (b.last_message?.created_at ?? "").localeCompare(a.last_message?.created_at ?? "")),
+  [conversations, conversationView, deferredConversationSearch]);
   const totalUnread=useMemo(()=>conversations.reduce((sum,c)=>sum+(c.unread_count||0),0),[conversations]);
-  const visibleMessages=useMemo(()=>{const q=messageSearch.trim().toLocaleLowerCase();return q?messages.filter(m=>m.plaintext.toLocaleLowerCase().includes(q)||m.fileEnvelope?.fileName.toLocaleLowerCase().includes(q)):messages},[messages,messageSearch]);
+  const roomMessages = useMemo(() => messages.filter(message => message.conversation_id === selected?.conversation_id),
+    [messages, selected?.conversation_id]);
+  const streamAuthors = useMemo(() => {
+    if (!selected || selected.type === "direct" || !session) return null;
+    const keysBelongToRoom = keyConversationId === selected.conversation_id;
+    return communityAuthors(selected.members ?? [], session, keysBelongToRoom ? ownKeys : [], keysBelongToRoom ? peerKeyOwners : {});
+  }, [selected, session, keyConversationId, ownKeys, peerKeyOwners]);
+  const messageQuery = showMessageSearch ? messageSearch.trim().toLocaleLowerCase() : "";
+  const visibleMessages = useMemo(() => messageQuery ? roomMessages.filter(message => !message.secretLocked && !message.decryptError
+    && (message.plaintext.toLocaleLowerCase().includes(messageQuery)
+      || message.fileEnvelope?.fileName.toLocaleLowerCase().includes(messageQuery))) : roomMessages, [messageQuery, roomMessages]);
+  const replySources = useMemo(() => {
+    // Re-evaluate old decrypted pages against the current approved device list.
+    // A rotation can happen before the next page of history replaces a cached bubble.
+    const senders = new Set<string>();
+    if (session) senders.add(session.deviceId.toLowerCase());
+    if (keysMatchConversation && !peerLoadError && (peerLoadState === "ready" || peerLoadState === "loading")) {
+      for (const key of [...peerKeys, ...ownKeys]) {
+        if (key.device_public_key && key.device_key_signature && peerTrust[key.device_id]?.status === "verified") {
+          senders.add(key.device_id.toLowerCase());
+        }
+      }
+    }
+    const sources = new Map<string, ChatMessage | null>();
+    for (const message of messages) {
+      if (message.conversation_id === selected?.conversation_id) {
+        sources.set(rowKey(message), canQuote(message) && senders.has(message.sender_device_id.toLowerCase()) ? message : null);
+      }
+    }
+    return sources;
+  }, [messages, selected?.conversation_id, session?.deviceId, keysMatchConversation, peerLoadState,
+    peerLoadError, peerKeys, ownKeys, peerTrust]);
+  const draftReplySource = draftReplyKey ? replySources.get(draftReplyKey) : undefined;
   const lastOutgoingLogicalId=useMemo(()=>[...visibleMessages].reverse().find(m=>m.sender_device_id===session?.deviceId||ownKeys.some(k=>k.device_id===m.sender_device_id))?.logical_message_id??null,[visibleMessages,session?.deviceId,ownKeys]);
   const peerIsTyping=Boolean(selected&&peerTypingConversation===selected.conversation_id);
   const conversationTitle=selected?(selected.type==="direct"?(selected.peer?.nickname||selected.peer?.username||"대화"):(selected.title||"그룹")):"";
-  useEffect(()=>{restoredConversationRef.current=false},[session?.userId]);
   useEffect(()=>{conversationsRef.current=conversations},[conversations]);
-  const updateMessageScrollState=useCallback(()=>{const element=messageListRef.current;if(!element)return;const nearBottom=element.scrollHeight-element.scrollTop-element.clientHeight<120;messageListNearBottomRef.current=nearBottom;setShowJumpToLatest(!nearBottom)},[]);
-  const scrollToLatest=useCallback((behavior:ScrollBehavior="smooth")=>{const element=messageListRef.current;if(!element)return;element.scrollTo({top:element.scrollHeight,behavior});messageListNearBottomRef.current=true;setShowJumpToLatest(false)},[]);
-  useEffect(()=>{messageListNearBottomRef.current=true;setShowJumpToLatest(false);requestAnimationFrame(()=>scrollToLatest("auto"))},[selected?.conversation_id,scrollToLatest]);
-  useEffect(()=>{if(messageListNearBottomRef.current)requestAnimationFrame(()=>scrollToLatest("smooth"));else setShowJumpToLatest(true)},[messages.length,peerIsTyping,scrollToLatest]);
+  const updateMessageScrollState = useCallback(() => {
+    const pane = messageListRef.current;
+    if (!pane) return;
+    const atBottom = pane.scrollHeight - pane.clientHeight - pane.scrollTop <= 4;
+    messageListNearBottomRef.current = atBottom;
+    setShowJumpToLatest(!atBottom);
+  }, []);
+  const scrollToLatest = useCallback((behavior: ScrollBehavior = "auto") => {
+    const pane = messageListRef.current;
+    if (pane) pane.scrollTo({ top: pane.scrollHeight, behavior });
+  }, []);
+  useLayoutEffect(() => {
+    messageListNearBottomRef.current = true;
+    setShowJumpToLatest(false);
+  }, [selected?.conversation_id]);
+  useLayoutEffect(() => {
+    if (messageListNearBottomRef.current && !showMessageSearch) scrollToLatest("instant");
+  }, [selected?.conversation_id, visibleMessages, peerIsTyping, showMessageSearch, scrollToLatest]);
+  useLayoutEffect(() => {
+    const pane = messageListRef.current;
+    if (!pane || showMessageSearch) return;
+    // The composer and protection notices can resize after history arrives.
+    const observer = new ResizeObserver(() => {
+      if (messageListNearBottomRef.current) scrollToLatest("instant");
+      updateMessageScrollState();
+    });
+    observer.observe(pane);
+    return () => observer.disconnect();
+  }, [selected?.conversation_id, adminMode, showMessageSearch, scrollToLatest, updateMessageScrollState]);
   useEffect(()=>{if(selected&&conversationAccepted&&!window.matchMedia("(max-width: 700px)").matches)requestAnimationFrame(()=>composerInputRef.current?.focus())},[selected?.conversation_id,conversationAccepted]);
-  useEffect(()=>{const input=composerInputRef.current;if(!input)return;input.style.height="0px";input.style.height=`${Math.min(128,Math.max(44,input.scrollHeight))}px`},[draft,selected?.conversation_id]);
-  useEffect(()=>{const onKeyDown=(event:KeyboardEvent)=>{const modifier=event.ctrlKey||event.metaKey;if(modifier&&event.key.toLocaleLowerCase()==="k"){event.preventDefault();if(window.matchMedia("(max-width: 700px)").matches)chooseConversation(null);requestAnimationFrame(()=>searchInputRef.current?.focus());return}if(modifier&&event.key.toLocaleLowerCase()==="f"&&selected){event.preventDefault();setShowMessageSearch(true);return}if(event.key==="Escape"){if(showMessageSearch){setShowMessageSearch(false);setMessageSearch("");return}if(showChatMenu||showMainMenu||showComposerOptions){setShowChatMenu(false);setShowMainMenu(false);setShowComposerOptions(false);return}if(selected&&window.matchMedia("(max-width: 700px)").matches)chooseConversation(null)}};window.addEventListener("keydown",onKeyDown);return()=>window.removeEventListener("keydown",onKeyDown)},[selected,showMessageSearch,showChatMenu,showMainMenu,showComposerOptions]);
+  useLayoutEffect(() => {
+    const input = composerInputRef.current;
+    if (!input) return;
+    const resize = () => {
+      input.style.height = "auto";
+      const borderHeight = input.offsetHeight - input.clientHeight;
+      input.style.height = `${input.scrollHeight + borderHeight}px`;
+    };
+    resize();
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, [draft, selected?.conversation_id]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || adminMode
+        || document.querySelector('dialog[open], [role="dialog"], .modal-backdrop, .call-overlay')) return;
+      const modifier = event.ctrlKey || event.metaKey;
+      if (modifier && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setWorkspaceId(null);
+        newlyCreatedServer.current = null;
+        if (window.matchMedia("(max-width: 700px)").matches) chooseConversation(null);
+        requestAnimationFrame(() => searchInputRef.current?.focus());
+      } else if (modifier && event.key.toLowerCase() === "f" && selected) {
+        event.preventDefault();
+        setShowMessageSearch(true);
+        messageSearchField.current?.focus();
+        messageSearchField.current?.select();
+      } else if (event.key === "Escape") {
+        if (showChatMenu || showMainMenu || showComposerOptions) {
+          setShowChatMenu(false); setShowMainMenu(false); setShowComposerOptions(false);
+        } else if (showMessageSearch) closeMessageSearch();
+        else if (selected && window.matchMedia("(max-width: 700px)").matches) chooseConversation(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selected, showMessageSearch, showChatMenu, showMainMenu, showComposerOptions, adminMode, closeMessageSearch]);
 
   const syncLocalPrekeys=useCallback(async(s:Session)=>{const b=await ensureE2eeBundle(s.username);await uploadPreKeys(s,s.deviceId,[{key_id:b.signedPrekeyId,public_key:b.signedPrekeyPublicKey,signature:b.signedPrekeySignature,kind:"signed"},...b.oneTimePrekeys.map(k=>({key_id:k.key_id,public_key:k.public_key,kind:"one_time" as const}))])},[]);
-  const refreshConversations=useCallback(async()=>{if(!session||approvalRequired)return;try{const c=await listConversations(session);setConversations(c);setSelected(cur=>{if(cur)return c.find(v=>v.conversation_id===cur.conversation_id)??cur;if(restoredConversationRef.current)return null;restoredConversationRef.current=true;const previous=loadLastConversation(session.userId);return previous?c.find(v=>v.conversation_id===previous)??null:null})}catch(e){setNotice(`대화 목록 오류: ${String(e)}`)}},[session,approvalRequired]);
+  const chooseConversation = useCallback((next: Conversation | null) => {
+    if (next) {
+      setReturnRoomId(null);
+      newlyCreatedServer.current = null;
+      if (next.type === "channel" && next.server_id) {
+        lastServerChannels.current.set(next.server_id, next.conversation_id);
+      } else {
+        setWorkspaceId(null);
+      }
+    }
+    const currentSession = activeSession.current;
+    const nextId = next?.conversation_id ?? null;
+    restoredConversationRef.current = true;
+    const previousId = selectedId.current;
+    if (nextId !== previousId) {
+      selectedId.current = nextId;
+      selectedRequestRef.current += 1;
+      olderRequest.current = null;
+      historyPaged.current = false;
+      setLoadingOlderMessages(false);
+      setDraft(currentSession && nextId ? loadDraft(currentSession.userId, nextId) : "");
+      setDraftReplyKey(currentSession && nextId ? loadDraftReply(currentSession.userId, nextId) : null);
+      setJumpTarget(null);
+      if (previousId) setDraftFiles(files => withoutDraftFiles(files, (id, entry) => id === previousId && entry.secret));
+      setSecretSend(false);
+      setMessageSearch("");
+      setShowMessageSearch(false);
+      setShowChatMenu(false);
+      setSendState("idle");
+      setForgetDeliveryPrompt(null);
+    }
+    if (currentSession) saveLastConversation(currentSession.userId, nextId);
+    setSelected(next);
+  }, []);
+
+  function openSocial(section?: "groups" | "servers", serverId?: string, action?: "create-channel") {
+    setSocialEntry({section, serverId, action});
+    setShowSocial(true);
+    setShowMainMenu(false);
+  }
+
+  function enterServer(serverId: string, channels: Conversation[]) {
+    setShowMainMenu(false);
+    setWorkspaceId(serverId);
+    newlyCreatedServer.current = null;
+    const previous = lastServerChannels.current.get(serverId);
+    const target = channels.find(room => room.conversation_id === previous)
+      ?? channels.find(room => !room.archived) ?? channels[0];
+    chooseConversation(window.matchMedia("(max-width: 700px)").matches ? null : target ?? null);
+  }
+
+  const changeSearch = useCallback((value: string) => {
+    directoryRevision.current++;
+    searchRequest.current?.abort();
+    searchRequest.current = null;
+    setSearch(value);
+    setSearchResults([]);
+    setUserSearchState("idle");
+  }, []);
+
+  useEffect(() => {
+    const readLink = () => setContactIntent(readContactIntent(activeSession.current !== null));
+    window.addEventListener("hashchange", readLink);
+    return () => window.removeEventListener("hashchange", readLink);
+  }, []);
+
+  const clearContactLink = useCallback(() => {
+    if (contactIntent && window.location.hash === contactIntent.hash) {
+      history.replaceState(history.state, "", window.location.pathname + window.location.search);
+      setContactIntent(null);
+    }
+  }, [contactIntent]);
+
+  const contactHandle = contactIntent?.kind === "contact" ? contactIntent.handle : undefined;
+  const contactKind = contactHandle && contactHandle === session?.username.toLowerCase() ? "self"
+    : contactHandle && selected?.type === "direct" && selected.peer?.username?.toLowerCase() === contactHandle ? "current"
+    : contactIntent?.kind;
+  const showContactSearch = useCallback((focus: boolean) => {
+    if (!contactHandle || !contactIntent || contactIntent.hash !== window.location.hash) return;
+    if (selectedId.current) {
+      setReturnRoomId(selectedId.current);
+      chooseConversation(null);
+    } else {
+      // Leave the last saved room intact when a new tab opens directly into a lookup.
+      restoredConversationRef.current = true;
+    }
+    setWorkspaceId(null);
+    newlyCreatedServer.current = null;
+    changeSearch("@" + contactHandle);
+    setConversationView("all");
+    clearContactLink();
+    if (focus) requestAnimationFrame(() => searchInputRef.current?.focus());
+  }, [contactHandle, contactIntent, changeSearch, chooseConversation, clearContactLink]);
+
+  useEffect(() => {
+    if (contactKind === "contact" && session && !approvalRequired && !adminMode
+        && !contactIntent?.openedWhileSignedIn && !selectedId.current) showContactSearch(false);
+  }, [contactKind, contactIntent, session, approvalRequired, adminMode, showContactSearch]);
+
+  const discardRoomDrafts = useCallback((userId: string, removed: Set<string>) => {
+    if (!removed.size) return;
+    for (const id of removed) {
+      clearDraft(userId, id);
+      saveDraftReply(userId, id, null);
+    }
+    if (selectedId.current && removed.has(selectedId.current)) {
+      setDraft("");
+      setDraftReplyKey(null);
+      setSecretSend(false);
+    }
+    setDraftFiles(files => withoutDraftFiles(files, id => removed.has(id)));
+    setDeliveryAttempts(attempts => new Map([...attempts].filter(([id]) => !removed.has(id))));
+  }, []);
+
+  const refreshConversations = useCallback(async () => {
+    if (!session || approvalRequired || activeSession.current?.token !== session.token) return;
+    const requestId = ++listRequest.current;
+    const isCurrent = () => requestId === listRequest.current && activeSession.current?.token === session.token;
+    try {
+      const next = await listConversations(session);
+      if (!isCurrent()) return;
+      setConversations(next);
+      const acceptedRooms = new Set(next.filter(room => room.request_status === "accepted").map(room => room.conversation_id));
+      const removed = conversationsRef.current.filter(room => room.request_status === "accepted" && !acceptedRooms.has(room.conversation_id));
+      discardRoomDrafts(session.userId, new Set(removed.map(room => room.conversation_id)));
+      setInboxLoadState("ready");
+      const hasServer = (id: string) => next.some(room => room.server_id === id && room.type === "channel"
+        && room.request_status === "accepted" && room.members?.some(person => person.user_id === session.userId));
+      setWorkspaceId(id => id && !hasServer(id) ? null : id);
+      const createdId = newlyCreatedServer.current;
+      if (createdId) {
+        newlyCreatedServer.current = null;
+        const created = workspaceServers(next, session.userId).find(server => server.server_id === createdId);
+        if (created && !window.matchMedia("(max-width: 700px)").matches) chooseConversation(created.channels[0]);
+      }
+      const currentId = selectedId.current;
+      if (currentId) {
+        const current = next.find(item => item.conversation_id === currentId);
+        if (current) setSelected(current);
+        else chooseConversation(null);
+      } else if (!restoredConversationRef.current) {
+        const previous = loadLastConversation(session.userId);
+        chooseConversation(next.find(item => item.conversation_id === previous) ?? null);
+      }
+    } catch (error) {
+      if (isCurrent()) {
+        setInboxLoadState("error");
+        setNotice(`대화 목록 오류: ${friendlyError(error)}`);
+      }
+    }
+  }, [session, approvalRequired, chooseConversation, discardRoomDrafts]);
   useEffect(()=>{void refreshConversations()},[refreshConversations]);
 
-  const decryptWireMessages=useCallback(async(wire:WireMessage[],conversationId:string,s:Session,keys:DeviceKey[],own:DeviceKey[],trust:Record<string,PeerIdentityStatus>)=>{
+  const decryptWireMessages=useCallback(async(wire:WireMessage[],conversationId:string,s:Session,keys:DeviceKey[],own:DeviceKey[],trust:Record<string,PeerIdentityStatus>,starts:WireMessage[]=[])=>{
     const out:ChatMessage[]=[];let prekeysChanged=false;
-    for(const m of wire){
+    const visibleIds=new Set(wire.map(m=>m.message_id));
+    for(const m of [...starts.filter(m=>!visibleIds.has(m.message_id)),...wire]){
       let plaintext="";let decryptError=false;let fileEnvelope:FileMessageEnvelope|undefined;
+      let replyTo: ReplyReference | undefined;
       try{
-        if((m.message_type==="secret_text"||m.message_type==="secret_file")&&(!secretGatePrivate||secretAccessUntil<=Date.now())){plaintext="비밀 내용 · Arduino PIN 승인 후 열기";out.push({...m,plaintext});continue}
         if(m.e2ee_version!==4||m.message_number==null||!m.ratchet_session_id)throw new Error("이전/알 수 없는 E2EE 프로토콜은 자동 복호화하지 않습니다.");
         if(m.sender_device_id===s.deviceId){
           if(!m.recipient_device_id)throw new Error("수신 장치 메타데이터 없음");
           plaintext=await decryptOwnSentRatchet({username:s.username,ciphertext:m.ciphertext,nonce:m.nonce,conversationId,localDeviceId:s.deviceId,remoteDeviceId:m.recipient_device_id,senderMessageNumber:m.message_number,ratchetSessionId:m.ratchet_session_id,logicalMessageId:m.logical_message_id,messageType:m.message_type});
         }else{
-          const ownSender=own.find(k=>k.device_id===m.sender_device_id);const key=keys.find(k=>k.device_id===m.sender_device_id)??ownSender;if(!key?.device_public_key)throw new Error("송신 장치 키 없음");
-          if(!ownSender&&trust[key.device_id]?.status==="changed")throw new Error("상대 장치 Identity 변경 감지 — 재검증 전 차단");
+          const key=verifiedReceivingDevice(keys,own,trust,m.sender_device_id);
           plaintext=await decryptTextWithRatchet({username:s.username,ciphertext:m.ciphertext,nonce:m.nonce,senderDevicePublicKey:key.device_public_key,signedPrekeyId:m.signed_prekey_id??0,oneTimePrekeyId:m.one_time_prekey_id,ephemeralPublicKey:m.ephemeral_public_key,ratchetSessionId:m.ratchet_session_id,conversationId,localDeviceId:s.deviceId,remoteDeviceId:m.sender_device_id,senderMessageNumber:m.message_number,logicalMessageId:m.logical_message_id,messageType:m.message_type});
           if(m.one_time_prekey_id!=null){try{await consumeLocalOneTimePrekey(s.username,m.one_time_prekey_id);prekeysChanged=true}catch{/* already consumed or next login retries replenishment */}}
         }
-        if(m.message_type==="secret_text"||m.message_type==="secret_file"){const payload=JSON.parse(plaintext);plaintext=await openSecretPayload(payload,secretGatePrivate,`AKFES-SECRET:${conversationId}:${m.logical_message_id}:${m.recipient_device_id}`,m.sender_device_id===s.deviceId)}
-        if(m.message_type==="file"||m.message_type==="secret_file")fileEnvelope=parseFileEnvelope(plaintext);
+        if(m.message_type==="secret_text"||m.message_type==="secret_file"){
+          if(!secretGatePrivate||secretAccessUntil<=Date.now()){if(visibleIds.has(m.message_id))out.push({...m,plaintext:"비밀 내용 · Arduino PIN 승인 후 열기",secretLocked:true});continue}
+          const payload=JSON.parse(plaintext);plaintext=await openSecretPayload(payload,secretGatePrivate,`AKFES-SECRET:${conversationId}:${m.logical_message_id}:${m.recipient_device_id}`,m.sender_device_id===s.deviceId)
+        }
+        if (m.message_type === "file" || m.message_type === "secret_file") {
+          const { akfesReply, ...file } = parseFileEnvelope(plaintext);
+          fileEnvelope = file;
+          plaintext = file.fileName;
+          if (m.message_type === "file") replyTo = decodeReplyToken(akfesReply, m.logical_message_id);
+        } else if (m.message_type === "text") {
+          const decoded = decodeTextReply(plaintext, m.logical_message_id);
+          plaintext = decoded.body;
+          replyTo = decoded.replyTo;
+        }
       }catch(e){decryptError=true;plaintext=`복호화할 수 없음 · ${friendlyError(e)}`}
-      out.push({...m,plaintext,decryptError,fileEnvelope});
+      if(visibleIds.has(m.message_id))out.push({...m,plaintext,decryptError,fileEnvelope,replyTo});
     }
     if(prekeysChanged)try{await syncLocalPrekeys(s)}catch{/* next login retries replenishment */}
     return out;
   },[secretAccessUntil,secretGatePrivate,syncLocalPrekeys]);
 
-  const loadSelected=useCallback(async()=>{
-    if(!session||!selected||approvalRequired)return;
-    if(selected.request_status!=="accepted"){setPeerKeys([]);setOwnKeys([]);setPeerTrust({});setMessages([]);setPeerLoadState("idle");return}
+  const historyRoomId = selected?.conversation_id;
+  // The list endpoint returns fresh objects even for a read receipt or a mute toggle.
+  // Only the participant fields used by this request should invalidate room history.
+  const historyParticipants = useMemo(() => JSON.stringify(remoteUsers.map(member => [member.user_id, member.username])), [remoteUsers]);
+  useEffect(() => {
     const requestId=++selectedRequestRef.current;
-    const conversationId=selected.conversation_id;
-    const remoteUsers=(selected.members||[]).filter(member=>member.user_id!==session.userId);
-    if(remoteUsers.length===0&&selected.peer)remoteUsers.push({...selected.peer,role:"member"});
-    setPeerLoadState("loading");setPeerLoadError("");
-    try{
-      const [remoteKeyResults,ownKeyResult]=await Promise.all([
-        Promise.allSettled(remoteUsers.map(async member=>({userId:member.user_id,displayName:member.nickname||member.username,keys:await getUserKeys(member.user_id,session)}))),
-        Promise.allSettled([getUserKeys(session.userId,session)]),
-      ]);
-      const keyGroups=remoteKeyResults.flatMap(result=>result.status==="fulfilled"?[result.value]:[]);
-      const unavailableMembers=remoteKeyResults.flatMap((result,index)=>result.status==="rejected"?[remoteUsers[index]?.nickname||remoteUsers[index]?.username||"알 수 없는 참여자"]:[]);
-      const own=ownKeyResult[0]?.status==="fulfilled"?ownKeyResult[0].value:[];
-      const keys=keyGroups.flatMap(group=>group.keys);const owners=Object.fromEntries(keyGroups.flatMap(group=>group.keys.map(key=>[key.device_id,group.userId])));
-      if(requestId!==selectedRequestRef.current)return;
-      const trust:Record<string,PeerIdentityStatus>={};
-      for(const key of keys){try{trust[key.device_id]=await peerIdentityStatus(session.username,owners[key.device_id],key)}catch(e){trust[key.device_id]={status:"changed",safetyNumber:"",pinnedIdentityPublicKey:null};setNotice(`참여자 장치 키 검증 실패: ${String(e)}`)}}
-      if(requestId!==selectedRequestRef.current)return;
-      setPeerKeys(keys);setOwnKeys(own);setPeerTrust(trust);setPeerKeyOwners(owners);
-      const partialErrors=[...(unavailableMembers.length?[`${unavailableMembers.join(", ")} 장치 키를 불러오지 못했습니다.`]:[]),...(own.length===0?["현재 계정의 다른 장치 키를 불러오지 못했습니다."]:[])];
-      setPeerLoadError(partialErrors.join(" "));
-      const page=await getMessages(conversationId,session,{limit:50});const out=await decryptWireMessages(page.messages,conversationId,session,keys,own,trust);
-      if(requestId!==selectedRequestRef.current)return;
-      setMessages(current=>{const merged=new Map(current.filter(message=>message.conversation_id===conversationId).map(message=>[message.logical_message_id,message]));for(const message of out)merged.set(message.logical_message_id,message);return[...merged.values()].sort((a,b)=>(a.created_at??"").localeCompare(b.created_at??""))});setMessagesHasMore(page.has_more);setPeerLoadState("ready");
-      if(partialErrors.length)setNotice(`대화 기록은 열었지만 일부 장치가 전송 준비되지 않았습니다: ${partialErrors.join(" ")}`);
-    }catch(e){if(requestId===selectedRequestRef.current){const message=String(e);setPeerLoadState("error");setPeerLoadError(message);setNotice(`대화 보안 동기화 실패: ${message}`)}}
-  },[session,selected,approvalRequired,decryptWireMessages]);
-  useEffect(()=>{void loadSelected()},[loadSelected,syncVersion]);
+    if(!session||!historyRoomId||approvalRequired)return;
+    if(!conversationAccepted){setKeyConversationId(null);setPeerKeys([]);setOwnKeys([]);setPeerTrust({});setMessages([]);setPeerLoadState("idle");return}
+    const conversationId=historyRoomId;
+    setPeerLoadState("loading");
+    async function loadSelected(session: Session) {
+      try{
+        const [remoteKeyResults,ownKeyResult]=await Promise.all([
+          Promise.allSettled(remoteUsers.map(async member=>({userId:member.user_id,keys:await getUserKeys(member.user_id,session)}))),
+          Promise.allSettled([getUserKeys(session.userId,session)]),
+        ]);
+        const keyGroups=remoteKeyResults.flatMap(result=>result.status==="fulfilled"?[result.value]:[]);
+        const unavailableMembers=remoteKeyResults.flatMap((result,index)=>result.status==="rejected"||!result.value.keys.length?[`@${remoteUsers[index].username}`]:[]);
+        const own=ownKeyResult[0]?.status==="fulfilled"?ownKeyResult[0].value:[];
+        const keys=keyGroups.flatMap(group=>group.keys);const allDeviceIds=[...keys,...own].map(key=>key.device_id);if(new Set(allDeviceIds).size!==allDeviceIds.length)throw new Error("서버 장치 목록에 중복 ID가 있어 안전하게 처리할 수 없습니다.");const owners=Object.fromEntries([...keyGroups.flatMap(group=>group.keys.map(key=>[key.device_id,group.userId])),...own.map(key=>[key.device_id,session.userId])]);
+        if(requestId!==selectedRequestRef.current)return;
+        const trust:Record<string,PeerIdentityStatus>={};
+        for(const key of [...keys,...own.filter(k=>k.device_id!==session.deviceId)]){try{trust[key.device_id]=await peerIdentityStatus(session.username,owners[key.device_id],key)}catch(e){trust[key.device_id]={status:"changed",safetyNumber:"",pinnedIdentityPublicKey:null};setNotice(`참여자 장치 키 검증 실패: ${String(e)}`)}}
+        if(requestId!==selectedRequestRef.current)return;
+        setKeyConversationId(conversationId);setPeerKeys(keys);setOwnKeys(own);setPeerTrust(trust);setPeerKeyOwners(owners);
+        const partialErrors=[...(unavailableMembers.length?[`${unavailableMembers.join(", ")} 장치 키를 불러오지 못했습니다.`]:[]),...(own.length===0?["현재 계정의 다른 장치 키를 불러오지 못했습니다."]:[])];
+        setPeerLoadError(partialErrors.join(" "));
+        const page=await getMessages(conversationId,session,{limit:50});
+        if(requestId!==selectedRequestRef.current)return;
+        const out=await decryptWireMessages(page.messages,conversationId,session,keys,own,trust,page.session_starts);
+        if(requestId!==selectedRequestRef.current)return;
+        setMessages(current=>{const merged=new Map(current.filter(message=>message.conversation_id===conversationId).map(message=>[rowKey(message),message]));for(const message of out)merged.set(rowKey(message),message);return[...merged.values()].sort((a,b)=>compareMessagePositions(a.created_at??"",a.logical_message_id,b.created_at??"",b.logical_message_id))});if(!historyPaged.current)setMessagesHasMore(page.has_more);setPeerLoadState("ready");
+        if(partialErrors.length)setNotice(`대화 기록은 열었지만 일부 장치가 전송 준비되지 않았습니다: ${partialErrors.join(" ")}`);
+      }catch(e){if(requestId===selectedRequestRef.current){const message=String(e);setPeerLoadState("error");setPeerLoadError(message);setNotice(`대화 보안 동기화 실패: ${message}`)}}
+    }
+    void loadSelected(session);
+  },[session,historyRoomId,conversationAccepted,historyParticipants,approvalRequired,decryptWireMessages,syncVersion]);
   async function loadOlderMessages(){
-    if(!session||!selected||loadingOlderMessages||!messagesHasMore||messages.length===0||peerLoadState!=="ready")return;
-    const conversationId=selected.conversation_id,requestId=selectedRequestRef.current,before=messages[0].message_id;
+    const conversationId = selected?.conversation_id;
+    const before = messages.find(message => message.conversation_id === conversationId)?.message_id;
+    if (!session || !conversationId || !before || olderRequest.current || !messagesHasMore || peerLoadState !== "ready") return;
+    const requestId = selectedRequestRef.current;
+    const operation = Symbol();
+    olderRequest.current = operation;
     setLoadingOlderMessages(true);
     try{
       const page=await getMessages(conversationId,session,{limit:50,before});
-      const older=await decryptWireMessages(page.messages,conversationId,session,peerKeys,ownKeys,peerTrust);
-      if(requestId!==selectedRequestRef.current||selected.conversation_id!==conversationId)return;
-      setMessages(current=>{const ids=new Set(current.map(message=>message.message_id));return[...older.filter(message=>!ids.has(message.message_id)),...current]});
+      if(requestId!==selectedRequestRef.current || selectedId.current !== conversationId)return;
+      const older=await decryptWireMessages(page.messages,conversationId,session,peerKeys,ownKeys,peerTrust,page.session_starts);
+      if(requestId!==selectedRequestRef.current || selectedId.current !== conversationId)return;
+      setMessages(current=>{const ids=new Set(current.map(rowKey));return[...older.filter(message=>!ids.has(rowKey(message))),...current]});
+      historyPaged.current = true;
       setMessagesHasMore(page.has_more);
-    }catch(e){if(requestId===selectedRequestRef.current)setNotice(`이전 메시지를 불러오지 못했습니다: ${friendlyError(e)}`)}finally{if(requestId===selectedRequestRef.current)setLoadingOlderMessages(false)}
+    } catch (error) {
+      if (requestId === selectedRequestRef.current) setNotice(`이전 메시지를 불러오지 못했습니다: ${friendlyError(error)}`);
+    } finally {
+      if (olderRequest.current === operation) {
+        olderRequest.current = null;
+        setLoadingOlderMessages(false);
+      }
+    }
   }
-  useEffect(()=>{
-    if(!session||!selected)return;
-    const markVisibleRead=()=>{if(document.visibilityState!=="visible")return;const incoming=[...messages].reverse().find(m=>m.sender_device_id!==session.deviceId&&!ownKeys.some(k=>k.device_id===m.sender_device_id));if(!incoming||incoming.decryptError)return;const key=`${session.userId}:${selected.conversation_id}:${incoming.logical_message_id}`;if(lastMarkedReadRef.current===key)return;lastMarkedReadRef.current=key;void markConversationRead(selected.conversation_id,session).then(()=>{setConversations(cur=>cur.map(c=>c.conversation_id===selected.conversation_id?{...c,unread_count:0}:c));setSelected(cur=>cur?.conversation_id===selected.conversation_id?{...cur,unread_count:0}:cur)}).catch(()=>{if(lastMarkedReadRef.current===key)lastMarkedReadRef.current=null})};
-    markVisibleRead();document.addEventListener("visibilitychange",markVisibleRead);return()=>document.removeEventListener("visibilitychange",markVisibleRead);
-  },[session,selected?.conversation_id,messages,ownKeys]);
+  const readingConversation = conversationAccepted && Boolean(selected?.unread_count) && !approvalRequired
+    && !adminMode && !showMessageSearch && !messageSearch && !showPeerSecurity && !verification
+    && !showDevices && !showArduino && !showProfile && !showSocial && !peerProfileId && !secretPreview;
+  useVisibleRead(messageListRef, session, selected?.conversation_id, readingConversation,
+    selected?.supports_read_marker === true, visibleMessages, refreshConversations);
 
   useEffect(()=>{
     if(!session||approvalRequired)return;let socket:WebSocket|null=null;let retry:number|undefined;let heartbeat:number|undefined;let stopped=false;let attempt=0;
-    const connect=()=>{if(stopped)return;setWsState("connecting");socket=new WebSocket(websocketUrl(session));wsRef.current=socket;
-      socket.onopen=()=>socket?.send(JSON.stringify({type:"auth",token:session.token}));
-      socket.onmessage=e=>{try{const d=JSON.parse(e.data) as {type?:string;device_id?:string;conversation_id?:string;user_id?:string;reader_user_id?:string;read_at?:string;expires_in_ms?:number};if(d.type==="ready"){attempt=0;setWsState("online");if(heartbeat)clearInterval(heartbeat);heartbeat=window.setInterval(()=>socket?.readyState===WebSocket.OPEN&&socket.send(JSON.stringify({type:"ping"})),25000)}if(d.type==="conversation_request"||d.type==="conversation_accepted"){void refreshConversations();if(d.type==="conversation_request"&&document.hidden)showSystemNotification("AKFES 대화 요청","새 대화 요청이 도착했습니다.")}if(d.type==="new_message"){if(!messageSyncTimerRef.current)messageSyncTimerRef.current=window.setTimeout(()=>{messageSyncTimerRef.current=undefined;setSyncVersion(v=>v+1);void refreshConversations()},120);const conversation=conversationsRef.current.find(c=>c.conversation_id===d.conversation_id);if(document.hidden&&!conversation?.muted)showSystemNotification("AKFES 새 메시지","안전한 메시지가 도착했습니다.")}if(d.type==="read_receipt"&&d.conversation_id&&d.read_at){if(d.reader_user_id===session.userId){setConversations(cur=>cur.map(c=>c.conversation_id===d.conversation_id?{...c,unread_count:0}:c))}else{const apply=(c:Conversation)=>c.conversation_id===d.conversation_id?{...c,peer_last_read_at:d.read_at??c.peer_last_read_at}:c;setConversations(cur=>cur.map(apply));setSelected(cur=>cur?apply(cur):cur)}}if((d.type==="typing_start"||d.type==="typing_stop")&&d.conversation_id&&d.user_id!==session.userId){if(peerTypingTimerRef.current)clearTimeout(peerTypingTimerRef.current);if(d.type==="typing_start"){setPeerTypingConversation(d.conversation_id);peerTypingTimerRef.current=window.setTimeout(()=>setPeerTypingConversation(cur=>cur===d.conversation_id?null:cur),Math.max(1000,d.expires_in_ms??5000))}else setPeerTypingConversation(cur=>cur===d.conversation_id?null:cur)}if(d.type==="session_revoked"&&(!d.device_id||d.device_id===session.deviceId))window.dispatchEvent(new CustomEvent("akfes:session-expired"))}catch{}};
-      socket.onclose=e=>{if(heartbeat)clearInterval(heartbeat);if(wsRef.current===socket)wsRef.current=null;typingSentRef.current=null;setPeerTypingConversation(null);setWsState("offline");if(stopped)return;if(e.code===4001||e.code===4003){window.dispatchEvent(new CustomEvent("akfes:session-expired"));return}if(e.code===1008||e.code===1009){setNotice(`실시간 연결 설정 오류: ${e.reason||e.code}`);return}attempt=Math.min(attempt+1,6);retry=window.setTimeout(connect,Math.min(30000,1000*2**attempt))};socket.onerror=()=>{if(socket&&socket.readyState!==WebSocket.CLOSED)socket.close()};
+    const pendingRooms = new Set<string>();
+    let syncAllRooms = false;
+    const scheduleMessageSync = (conversationId?: string) => {
+      if (conversationId) pendingRooms.add(conversationId);
+      else syncAllRooms = true;
+      if (messageSyncTimerRef.current !== undefined) return;
+      messageSyncTimerRef.current = window.setTimeout(() => {
+        messageSyncTimerRef.current = undefined;
+        const activeRoom = selectedId.current;
+        if (activeRoom && (syncAllRooms || pendingRooms.has(activeRoom))) setSyncVersion(value => value + 1);
+        pendingRooms.clear();
+        syncAllRooms = false;
+        void refreshConversations();
+      }, 120);
+    };
+    const connect=()=>{if(stopped)return;setWsState("connecting");const connection=new WebSocket(websocketUrl(session));socket=connection;wsRef.current=connection;
+      connection.onopen=()=>{if(!stopped&&wsRef.current===connection)connection.send(JSON.stringify({type:"auth",token:session.token}))};
+      connection.onmessage=e=>{if(stopped||wsRef.current!==connection)return;try{const d=JSON.parse(e.data) as {type?:string;device_id?:string;conversation_id?:string;server_id?:string;removed?:boolean;user_id?:string;reader_user_id?:string;read_at?:string;expires_in_ms?:number};if(d.type==="ready"){const reconnected=attempt>0||wsRetryNonce>0;attempt=0;setWsState("online");if(reconnected){scheduleMessageSync();window.dispatchEvent(new Event("akfes:friendship-changed"));window.dispatchEvent(new Event("akfes:community-changed"))}if(heartbeat)clearInterval(heartbeat);heartbeat=window.setInterval(()=>socket?.readyState===WebSocket.OPEN&&socket.send(JSON.stringify({type:"ping"})),25000)}if(d.type==="community_changed" && d.server_id){
+        if(d.removed){
+          const removed=new Set(conversationsRef.current.filter(room=>room.server_id===d.server_id).map(room=>room.conversation_id));
+          discardRoomDrafts(session.userId, removed);
+          if(removed.has(selectedId.current??""))chooseConversation(null);
+          setWorkspaceId(id => id === d.server_id ? null : id);
+          if (newlyCreatedServer.current === d.server_id) newlyCreatedServer.current = null;
+          lastServerChannels.current.delete(d.server_id);
+          setConversations(rooms=>rooms.filter(room=>room.server_id!==d.server_id));
+        }
+        window.dispatchEvent(new CustomEvent("akfes:community-changed",{detail:{serverId:d.server_id}}));void refreshConversations();
+      }
+      if(d.type==="friendship_changed") window.dispatchEvent(new Event("akfes:friendship-changed"));if(d.type==="conversation_request"||d.type==="conversation_accepted"){void refreshConversations();if(d.type==="conversation_request"&&document.hidden)showSystemNotification("AKFES 대화 요청","새 대화 요청이 도착했습니다.")}if(d.type==="new_message"){scheduleMessageSync(d.conversation_id);const conversation=conversationsRef.current.find(c=>c.conversation_id===d.conversation_id);if(document.hidden&&!conversation?.muted)showSystemNotification("AKFES 새 메시지","안전한 메시지가 도착했습니다.")}if(d.type==="read_receipt"&&d.conversation_id){void refreshConversations()}if((d.type==="typing_start"||d.type==="typing_stop")&&d.conversation_id&&d.user_id!==session.userId){if(peerTypingTimerRef.current)clearTimeout(peerTypingTimerRef.current);if(d.type==="typing_start"){setPeerTypingConversation(d.conversation_id);peerTypingTimerRef.current=window.setTimeout(()=>setPeerTypingConversation(cur=>cur===d.conversation_id?null:cur),Math.max(1000,d.expires_in_ms??5000))}else setPeerTypingConversation(cur=>cur===d.conversation_id?null:cur)}if(d.type==="session_revoked"&&(!d.device_id||d.device_id===session.deviceId))expireSession(session.token)}catch{}};
+      connection.onclose=e=>{if(stopped||wsRef.current!==connection)return;if(heartbeat)clearInterval(heartbeat);wsRef.current=null;typingSentRef.current=null;setPeerTypingConversation(null);setWsState("offline");if(e.code===4001||e.code===4003){expireSession(session.token);return}if(e.code===1008||e.code===1009){setNotice(`실시간 연결 설정 오류: ${e.reason||e.code}`);return}attempt=Math.min(attempt+1,6);retry=window.setTimeout(connect,Math.min(30000,1000*2**attempt))};connection.onerror=()=>{if(!stopped&&connection.readyState!==WebSocket.CLOSED)connection.close()};
     };
     connect();return()=>{stopped=true;if(retry)clearTimeout(retry);if(heartbeat)clearInterval(heartbeat);if(messageSyncTimerRef.current){clearTimeout(messageSyncTimerRef.current);messageSyncTimerRef.current=undefined}if(peerTypingTimerRef.current)clearTimeout(peerTypingTimerRef.current);if(wsRef.current===socket)wsRef.current=null;socket?.close()};
-  },[session,approvalRequired,refreshConversations,wsRetryNonce]);
+  },[session,approvalRequired,refreshConversations,wsRetryNonce,expireSession]);
   useEffect(()=>{const socket=wsRef.current;if(wsState!=="online"||!socket)return;const forward=(event:MessageEvent)=>{try{const detail=JSON.parse(String(event.data));if(typeof detail?.type==="string"&&detail.type.startsWith("call_"))window.dispatchEvent(new CustomEvent("akfes:call-signal",{detail}))}catch{}};socket.addEventListener("message",forward);return()=>socket.removeEventListener("message",forward)},[wsState,session?.deviceId]);
   useEffect(()=>{
     const conversationId=selected?.conversation_id??null;
@@ -268,19 +937,79 @@ function App(){
     return()=>clearInterval(poll);
   },[session,approvalRequired,wsState,selected?.conversation_id,refreshConversations]);
 
-  async function submitAuth(e:React.FormEvent){e.preventDefault();setBusy(true);setRevokedBindingDetected(false);try{
-    if(!productionApiConfigured())throw new Error("Production VITE_AKFES_API_BASE가 설정되지 않았습니다.");if(apiIsConfigurable())setApiBase(serverUrl);
-    await unlockCryptoProfile(username,password);
-    const identity=await ensureIdentity(username);let payload;
-    if(authMode==="register"){
-      payload=await register({username,password,invite_code:inviteCode,device_name:desktop?"AKFES Desktop":"AKFES Web",identity_public_key:identity.identityPublicKey,device_public_key:identity.devicePublicKey,device_key_signature:identity.deviceKeySignature});
-    }else{
-      let proof:Record<string,unknown>={};if(identity.serverDeviceId){const c=await createDeviceChallenge(username,identity.serverDeviceId);proof={device_id:identity.serverDeviceId,device_challenge_id:c.challenge_id,device_proof_b64:await signDeviceProof(username,c.challenge_id,c.nonce,identity.serverDeviceId)}}
-      payload=await login({username,password,device_name:desktop?"AKFES Desktop":"AKFES Web",identity_public_key:identity.identityPublicKey,device_public_key:identity.devicePublicKey,device_key_signature:identity.deviceKeySignature,...proof});
+  function switchAuthMode(mode: "login" | "register") {
+    setAuthMode(mode);
+    setCheckedFields({});
+    setRegistrationFeedback("");
+    setNotice("");
+  }
+  const registering = authMode === "register";
+  const registrationValues = {username, password, invite: inviteCode};
+  function registrationField(field: RegistrationField) {
+    const error = registering && checkedFields[field] ? registrationIssue(field, registrationValues[field]) : "";
+    return {
+      props: {
+        name: field,
+        "aria-describedby": registering ? `registration-${field}-hint` : undefined,
+        "aria-invalid": error ? true as const : undefined,
+        onBlur: () => { if (registering) setCheckedFields(previous => ({...previous, [field]: true})); },
+      },
+      hint: registering && <small id={`registration-${field}-hint`} className={error ? "registration-hint invalid" : "registration-hint"}>{error || registrationHints[field]}</small>,
+    };
+  }
+  async function submitAuth(e:React.FormEvent<HTMLFormElement>){
+    e.preventDefault();
+    if (busy) return;
+    if (registering) {
+      setRegistrationFeedback("");
+      const invalid = registrationFields.find(field => registrationIssue(field, registrationValues[field]));
+      if (invalid) {
+        setCheckedFields({username: true, password: true, invite: true});
+        const input = e.currentTarget.elements.namedItem(invalid);
+        if (input instanceof HTMLInputElement) input.focus();
+        return;
+      }
     }
-    const next=sessionFromAuth(payload);await bindServerDevice(username,payload.device_id);saveLastUsername(payload.username,rememberUsername);setUsername(payload.username);setSession(next);setPassword("");setApprovalRequired(Boolean(payload.requires_approval));setBootstrapRequired(Boolean(payload.bootstrap_required));setArduinoSetupRequired(Boolean(payload.arduino_setup_required));setApprovalCode(payload.approval_code??"");
-    if(!payload.requires_approval){try{await syncLocalPrekeys(next);setNotice("로그인 완료 · 모든 승인 장치에서 같은 대화를 동기화합니다.")}catch(e){setNotice(`로그인 완료 · PreKey 동기화 실패: ${String(e)}`)}}else setNotice(payload.registration_resumed?"중단된 회원가입을 복구했습니다. Arduino PIN을 설정하고 첫 장치 승인을 완료하세요.":"이 장치는 승인 대기 중입니다.");
-  }catch(e){const message=friendlyError(e);lockCryptoProfile();if(message.includes("Device revoked")){setRevokedBindingDetected(true);setNotice("이 PC의 이전 장치는 폐기되어 복구할 수 없습니다. 아래 버튼으로 이 PC를 새 장치로 등록하세요.")}else if(message.includes("Device proof service unavailable")){setNotice("장치 재로그인 서비스를 사용할 수 없습니다. 로컬 서버를 최신 코드로 다시 시작하세요.")}else setNotice(`인증 실패: ${message}`)}finally{setBusy(false)}}
+    if(androidConnection.enabled&&androidConnection.status!=="ready"){void androidConnection.check();return}setBusy(true);setRevokedBindingDetected(false);try{
+    await pendingLogout.current;
+    if(!productionApiConfigured())throw new Error("Production VITE_AKFES_API_BASE가 설정되지 않았습니다.");if(apiIsConfigurable())setApiBase(serverUrl);
+    const normalizedUsername=username.trim().toLowerCase();
+    if(!/^[a-z0-9_.-]{3,64}$/.test(normalizedUsername))throw new Error("아이디는 영문, 숫자, 점, 밑줄, 하이픈만 사용해 3~64자로 입력하세요.");
+    await unlockCryptoProfile(normalizedUsername,password);
+    const identity=await ensureIdentity(normalizedUsername);let payload;
+    if(authMode==="register"){
+      payload=await register({username:normalizedUsername,password,invite_code:inviteCode.trim(),device_name:deviceName,identity_public_key:identity.identityPublicKey,device_public_key:identity.devicePublicKey,device_key_signature:identity.deviceKeySignature});
+    }else{
+      let proof:Record<string,unknown>={};if(identity.serverDeviceId){const c=await createDeviceChallenge(normalizedUsername,identity.serverDeviceId);proof={device_id:identity.serverDeviceId,device_challenge_id:c.challenge_id,device_proof_b64:await signDeviceProof(normalizedUsername,c.challenge_id,c.nonce,identity.serverDeviceId)}}
+      payload=await login({username:normalizedUsername,password,device_name:deviceName,identity_public_key:identity.identityPublicKey,device_public_key:identity.devicePublicKey,device_key_signature:identity.deviceKeySignature,...proof});
+    }
+    const next=sessionFromAuth(payload);await bindServerDevice(normalizedUsername,payload.device_id);saveLastUsername(payload.username,rememberUsername);setUsername(payload.username);setSession(next);setPassword("");setApprovalRequired(Boolean(payload.requires_approval));setBootstrapRequired(Boolean(payload.bootstrap_required));setArduinoSetupRequired(Boolean(payload.arduino_setup_required));setApprovalCode(payload.approval_code??"");setTrustedApproval(payload.trusted_approval_available === true);
+    if(!payload.requires_approval){
+      const completed = authMode === "register" ? "계정을 만들었습니다." : "로그인했습니다.";
+      try {
+        await syncLocalPrekeys(next);
+        setNotice(completed);
+      } catch (error) {
+        setNotice(`${completed} 장치 키를 동기화하지 못했습니다. ${friendlyError(error)}`);
+      }
+    } else setNotice(payload.registration_resumed&&payload.bootstrap_required&&!isAndroidApp?"중단된 회원가입을 복구했습니다. Arduino PIN을 설정하고 첫 장치 승인을 완료하세요.":"이 장치는 승인 대기 중입니다.");
+  } catch (error) {
+    const message = friendlyError(error);
+    lockCryptoProfile();
+    if (error instanceof TypeError && androidConnection.enabled) void androidConnection.check();
+    if (registering && error instanceof HttpResponseError && error.message === "Registration is not available") {
+      setRegistrationFeedback("가입을 완료하지 못했습니다. 아이디와 초대 코드를 확인해 주세요. 이미 가입했다면 로그인할 수 있습니다.");
+    } else if (registering && error instanceof HttpResponseError && error.status === 429) {
+      setRegistrationFeedback("가입 시도가 많아 잠시 기다려야 합니다. 나중에 다시 시도해 주세요.");
+    } else if (authMode === "login" && (message === "Invalid credentials" || message.startsWith("웹 장치 키를 열 수 없습니다."))) {
+      setNotice("아이디와 비밀번호를 확인한 뒤 다시 시도해 주세요.");
+    } else if (message.includes("Device revoked")) {
+      setRevokedBindingDetected(true);
+      setNotice("이 기기의 이전 장치 연결이 폐기되었습니다. 아래 버튼으로 새 장치 등록을 준비하세요.");
+    } else if (message.includes("Device proof service unavailable")) {
+      setNotice("장치 재로그인 서비스를 사용할 수 없습니다. 로컬 서버를 최신 코드로 다시 시작하세요.");
+    } else setNotice(`인증 실패: ${message}`);
+  } finally { setBusy(false); }}
 
   async function registerRevokedComputerAgain(){if(!username.trim()||!password){setNotice("사용자 이름과 비밀번호를 입력한 뒤 다시 시도하세요.");return}setBusy(true);try{await unlockCryptoProfile(username,password);await clearServerDeviceBinding(username);lockCryptoProfile();setRevokedBindingDetected(false);setNotice("이 PC의 폐기된 장치 연결을 해제했습니다. 이제 로그인을 누르면 새 승인 요청이 생성됩니다.")}catch(e){lockCryptoProfile();setNotice(`새 장치 등록 준비 실패: ${String(e)}`)}finally{setBusy(false)}}
 
@@ -295,58 +1024,473 @@ function App(){
   async function bootstrap(){if(!session)return;setArduinoBusy(true);try{const selectedPort=await resolveArduinoPort();if(bootstrapRequired)await installBootstrapFirmware(selectedPort);const c=await createArduinoChallenge(session,"device.bootstrap");if(!c.pin_required)throw new Error("서버가 키패드 PIN 등록을 활성화하지 못했습니다.");setArduinoStatus(`첫 승인을 위해 키패드 PIN 입력 후 ${keypadConfirmKey} 키를 누르세요.`);const response=await arduinoChallenge(selectedPort,c.nonce,true);await verifyArduinoChallenge(c.challenge_id,response,session,"device.bootstrap");setNotice("첫 장치 승인 완료. 새 세션을 위해 다시 로그인하세요.");setSession(null);setApprovalRequired(false);setBootstrapRequired(false)}catch(e){setNotice(`첫 장치 승인 실패: ${String(e)}`)}finally{setArduinoBusy(false)}}
   async function changeArduinoPin(){if(!session)return;setArduinoBusy(true);try{const selectedPort=await resolveArduinoPort();const firstSetup=arduinoSetupRequired;if(firstSetup){await installBootstrapFirmware(selectedPort);setArduinoSetupRequired(false)}else{const grant=await authArduino("arduino.pin_setup",selectedPort);const setup=await startArduinoPinProvisioning(session,grant);const provisioned=await provisionLocalArduino(session.username,session.deviceId,selectedPort,setup.device_secret_hex,currentKeypadConfig());setup.device_secret_hex="";if(!provisioned.firmwareVerified)throw new Error("새 키패드 펌웨어 검증에 실패했습니다.");await finishPhysicalPinSetup(selectedPort,setup.setup_id)}setArduinoStatus("새 Arduino 키패드 PIN 적용 완료");setNotice(firstSetup?"이 PC용 Arduino 키패드 설정을 완료했습니다.":"Arduino 키패드 PIN을 안전하게 변경했습니다.")}catch(e){setNotice(`Arduino PIN 설정 실패: ${String(e)}`)}finally{setArduinoBusy(false)}}
   async function migrateLegacyKeypadFirmware(){if(!session)return;setArduinoBusy(true);try{const selectedPort=await resolveArduinoPort();setNotice("기존 장치 결속을 유지하면서 키패드 펌웨어로 전환 중입니다.");const result=await upgradeLocalArduinoKeypad(session.username,session.deviceId,selectedPort,currentKeypadConfig());if(!result.firmwareVerified)throw new Error("키패드 펌웨어 검증에 실패했습니다.");setNotice(`전환 완료 · 키패드에서 기존 PIN 입력 후 ${keypadConfirmKey} 키를 누르세요.`);await authArduino("device.approve",selectedPort);setArduinoStatus("기존 Arduino를 키패드 방식으로 전환하고 인증했습니다.");setNotice("키패드 펌웨어 전환 완료. 이제 PIN은 앱에 입력하지 않습니다.")}catch(e){setNotice(`기존 Arduino 키패드 전환 실패: ${String(e)}`)}finally{setArduinoBusy(false)}}
-  async function refreshDevices(){if(!session)return;try{setDevices(await listDevices(session));setShowDevices(true)}catch(e){setNotice(`장치 목록 오류: ${String(e)}`)}}
-  async function doDeviceAction(kind:"approve"|"revoke",id:string){if(!session)return;setArduinoBusy(true);try{const action=kind==="approve"?"device.approve":"device.revoke";const grant=await authArduino(action);if(kind==="approve"){await approveDevice(id,session,grant);setNotice("장치를 승인했습니다. 해당 장치에서 다시 로그인하세요.")}else{await revokeDevice(id,session,grant);setNotice("장치를 폐기했습니다. 폐기된 기록은 되돌릴 수 없지만 해당 PC를 새 장치로 다시 등록할 수 있습니다.")}setDevices(await listDevices(session))}catch(e){setNotice(`장치 작업 실패: ${String(e)}`)}finally{setArduinoBusy(false)}}
-  async function revokeOthers(){if(!session)return;try{const g=await authArduino("device.revoke_all");await revokeAllOtherDevices(session,g);setDevices(await listDevices(session))}catch(e){setNotice(`장치 폐기 실패: ${String(e)}`)}}
-  async function performLogout(){if(session){try{await logout(session)}catch{} }lockCryptoProfile();setSession(null);setSelected(null);setMessages([]);setApprovalRequired(false);setBootstrapRequired(false);setArduinoSetupRequired(false);setApprovalCode("");setNotice("로그아웃했습니다.")}
+  async function hardwareDeviceAction(action: "approve" | "revoke" | "revoke-all", deviceId?: string) {
+    if (!session) throw new Error("다시 로그인하세요.");
+    if (action === "revoke-all") {
+      await revokeAllOtherDevices(session, await authArduino("device.revoke_all"));
+      return;
+    }
+    if (!deviceId) throw new Error("장치를 선택하세요.");
+    const grant = await authArduino(action === "approve" ? "device.approve" : "device.revoke");
+    if (action === "approve") await approveDevice(deviceId, session, grant);
+    else await revokeDevice(deviceId, session, grant);
+  }
+  function backToLogin() {
+    lockCryptoProfile();
+    setSession(null);
+    setAuthMode("login");
+    setApprovalRequired(false);
+    setBootstrapRequired(false);
+    setTrustedApproval(false);
+    setApprovalCode("");
+    setNotice("");
+  }
+  async function refreshApprovalCode() {
+    if (!session || busy) return;
+    setBusy(true);
+    try {
+      const status = await getPendingDeviceStatus(session);
+      if (activeSession.current?.token !== session.token) return;
+      setApprovalCode(status.approval_code || "");
+      setTrustedApproval(status.trusted_approval_available === true);
+      setNotice("현재 확인 코드를 불러왔습니다.");
+    } catch {
+      if (activeSession.current?.token === session.token) setNotice("코드를 불러올 수 없습니다. 다시 로그인해 확인하세요.");
+    } finally { setBusy(false); }
+  }
+  function performLogout() {
+    const current = activeSession.current;
+    if (current) {
+      const remoteLogout = logout(current).catch(() => {});
+      pendingLogout.current = remoteLogout;
+      void remoteLogout.finally(() => {
+        if (pendingLogout.current === remoteLogout) pendingLogout.current = null;
+      });
+    }
+    endSession("로그아웃했습니다.");
+  }
   async function enableNotifications(){if(typeof Notification==="undefined"){setNotice("이 환경은 시스템 알림을 지원하지 않습니다.");return}const permission=await Notification.requestPermission();setNotificationPermission(permission);setNotice(permission==="granted"?"새 메시지 시스템 알림을 켰습니다.":"브라우저 설정에서 알림 권한을 허용할 수 있습니다.")}
 
-  async function runSearch(e:React.FormEvent){e.preventDefault();if(!session||search.trim().length<3){setSearchAttempted(true);setSearchResults([]);return}setSearchAttempted(true);try{setSearchResults(await searchUsers(search.trim(),session))}catch(e){setNotice(`사용자 검색 실패: ${String(e)}`)}}
-  function chooseConversation(c:Conversation|null){setSelected(c);if(session)saveLastConversation(session.userId,c?.conversation_id??null);setDraft(session&&c?loadDraft(session.userId,c.conversation_id):"");setSelectedFile(null);setMessageSearch("");setShowMessageSearch(false);setShowChatMenu(false);setSendState("idle")}
-  async function startConversation(peer:UserPublic){if(!session)return;try{const c=await openDirect(peer.user_id,session);setSearch("");setSearchResults([]);setSearchAttempted(false);await refreshConversations();chooseConversation({...c,unread_count:c.unread_count??0,pinned:c.pinned??false,muted:c.muted??false,archived:c.archived??false,request_status:c.request_status??"pending",incoming_request:c.incoming_request??false});setNotice(c.request_status==="accepted"?"대화를 열었습니다.":c.request_status==="rejected"?"상대방이 이 대화 요청을 거절했습니다.":"대화 요청을 보냈습니다. 상대방이 수락하면 메시지를 보낼 수 있습니다.")}catch(e){setNotice(`대화 요청 실패: ${String(e)}`)}}
-  async function respondToConversation(accept:boolean){if(!session||!selected)return;setBusy(true);try{if(accept){const next=await acceptConversation(selected.conversation_id,session);setSelected(cur=>cur?{...cur,...next,request_status:"accepted",incoming_request:false}:cur);setNotice("대화 요청을 수락했습니다. 일반 메시지는 바로 사용할 수 있고 비밀 메시지는 안전번호 확인이 필요합니다.");setSyncVersion(v=>v+1)}else{await rejectConversation(selected.conversation_id,session);chooseConversation(null);setNotice("대화 요청을 거절했습니다.")}await refreshConversations()}catch(e){setNotice(`대화 요청 처리 실패: ${friendlyError(e)}`)}finally{setBusy(false)}}
+  async function runSearch(event: React.FormEvent) {
+    event.preventDefault();
+    if (!session) return;
+    if (searchRequest.current) return;
+    setSearchResults([]);
+    if (!/^[A-Za-z0-9_.-]{3,64}$/.test(searchHandle)) {
+      setUserSearchState("invalid");
+      return;
+    }
+    setUserSearchState("loading");
+    const controller = new AbortController();
+    searchRequest.current = controller;
+    const epoch = sessionEpoch.current;
+    try {
+      const results = await searchUsers(searchHandle, session, controller.signal);
+      if (searchRequest.current !== controller || sessionEpoch.current !== epoch) return;
+      setSearchResults(results);
+      setUserSearchState("complete");
+    } catch (error) {
+      if (searchRequest.current === controller && sessionEpoch.current === epoch) {
+        setUserSearchState(error instanceof HttpResponseError && error.status === 429 ? "limited" : "error");
+      }
+    } finally {
+      if (searchRequest.current === controller) searchRequest.current = null;
+    }
+  }
+
+  function changeDraft(value: string) {
+    setDraft(value);
+    const current = activeSession.current;
+    const conversationId = selectedId.current;
+    if (current && conversationId && !secretSend) saveDraft(current.userId, conversationId, value);
+  }
+
+  function changeDraftReply(key: string | null) {
+    const conversationId = selectedId.current;
+    if (!session || !conversationId) return;
+    setDraftReplyKey(key);
+    saveDraftReply(session.userId, conversationId, key);
+  }
+
+  function replyAuthor(message: ChatMessage): string {
+    if (message.sender_device_id === session?.deviceId || ownKeys.some(key => key.device_id === message.sender_device_id)) return "나";
+    const owner = peerKeyOwners[message.sender_device_id];
+    const sender = selected?.members?.find(member => member.user_id === owner) ?? selected?.peer;
+    return sender?.nickname || sender?.username || "참여자";
+  }
+
+  function jumpToOriginal(message: ChatMessage) {
+    if (selectedId.current !== message.conversation_id) return;
+    messageListNearBottomRef.current = false;
+    setShowMessageSearch(false);
+    setMessageSearch("");
+    setJumpTarget({ conversation: message.conversation_id, messageId: message.message_id });
+  }
+
+  useLayoutEffect(() => {
+    if (!jumpTarget || selectedId.current !== jumpTarget.conversation) return;
+    const original = document.getElementById("message-" + jumpTarget.messageId);
+    if (original && messageListRef.current?.contains(original)) {
+      original.focus({ preventScroll: true });
+      original.scrollIntoView({ block: "center" });
+    }
+    setJumpTarget(null);
+  }, [jumpTarget]);
+
+  function changeSelectedFile(file: File | null, secret = secretSend) {
+    const roomId = selected?.conversation_id;
+    if (!roomId || selectedId.current !== roomId || !conversationAccepted || !session
+        || activeSession.current?.deviceId !== session.deviceId || activeSession.current?.userId !== session.userId) return;
+    const id = Symbol();
+    setDraftFiles(files => file ? new Map(files).set(roomId, { id, file, secret })
+      : withoutDraftFiles(files, id => id === roomId));
+  }
+
+  function changeSecretSend(enabled: boolean) {
+    if (selectedFile) changeSelectedFile(selectedFile, enabled);
+    setSecretSend(enabled);
+    if (enabled && session && selectedId.current) {
+      changeDraftReply(null);
+      clearDraft(session.userId, selectedId.current);
+    }
+  }
+  async function startConversation(peer: UserPublic) {
+    if (!session || openingPeer) return;
+    setOpeningPeer(peer.user_id);
+    const epoch = sessionEpoch.current;
+    const originalSelection = selectedId.current;
+    const originalSearch = directoryRevision.current;
+    try {
+      const conversation = await openDirect(peer.user_id, session);
+      if (sessionEpoch.current !== epoch) return;
+      if (selectedId.current === originalSelection && directoryRevision.current === originalSearch) {
+        changeSearch("");
+        chooseConversation({ ...conversation, unread_count: conversation.unread_count ?? 0 });
+      }
+      setNotice(conversation.request_status === "accepted" ? "대화를 열었습니다."
+        : conversation.request_status === "rejected" ? "상대방이 이 대화 요청을 거절했습니다." : "대화 요청을 보냈습니다.");
+      void refreshConversations();
+    } catch (error) {
+      if (sessionEpoch.current === epoch) setNotice(`대화 요청 실패: ${friendlyError(error)}`);
+    } finally {
+      if (sessionEpoch.current === epoch) setOpeningPeer(null);
+    }
+  }
+
+  async function respondToConversation(accept: boolean) {
+    if (!session || !selected || busy) return;
+    const conversationId = selected.conversation_id;
+    const epoch = sessionEpoch.current;
+    setBusy(true);
+    try {
+      if (accept) {
+        const next = await acceptConversation(conversationId, session);
+        if (sessionEpoch.current !== epoch) return;
+        setSelected(current => current?.conversation_id === conversationId
+          ? { ...current, ...next, request_status: "accepted", incoming_request: false } : current);
+        setNotice("대화 요청을 수락했습니다. 메시지를 보내기 전에 상대 장치의 안전번호를 확인하세요.");
+      } else {
+        await rejectConversation(conversationId, session);
+        if (sessionEpoch.current !== epoch) return;
+        if (selectedId.current === conversationId) chooseConversation(null);
+        setNotice("대화 요청을 거절했습니다.");
+      }
+      void refreshConversations();
+    } catch (error) {
+      if (sessionEpoch.current === epoch) setNotice(`대화 요청 처리 실패: ${friendlyError(error)}`);
+    } finally {
+      if (sessionEpoch.current === epoch) setBusy(false);
+    }
+  }
   async function changeConversationSetting(change:Partial<Pick<Conversation,"pinned"|"muted"|"archived">>){if(!session||!selected)return;try{const next=await updateConversationSettings(selected.conversation_id,change,session);const apply=(c:Conversation)=>c.conversation_id===selected.conversation_id?{...c,...next}:c;setConversations(cur=>cur.map(apply));setSelected(cur=>cur?apply(cur):cur);setNotice(change.archived===true?"대화를 보관했습니다.":change.archived===false?"대화를 목록으로 복원했습니다.":change.muted===true?"이 대화의 알림을 껐습니다.":change.muted===false?"이 대화의 알림을 켰습니다.":change.pinned===true?"대화를 상단에 고정했습니다.":"대화 고정을 해제했습니다.")}catch(e){setNotice(`대화 설정 실패: ${String(e)}`)}}
   async function verifyPeerDevice(key:DeviceKey){
     if(!session||!selected)return;const owner=peerKeyOwners[key.device_id];if(!owner)return;
     try{const status=peerTrust[key.device_id]??await peerIdentityStatus(session.username,owner,key);
       if(!status.safetyNumber)throw new Error("이 장치의 Safety Number를 만들지 못했습니다. 장치 목록을 새로고침한 뒤 다시 시도하세요.");
       setVerification({key,userId:owner,safetyNumber:status.safetyNumber});setVerificationInput("");setVerificationError("");
-    }catch(e){setNotice(`Identity 검증 실패: ${String(e)}`)}
+    }catch(e){setNotice(`상대 장치 확인 실패: ${String(e)}`)}
   }
   async function confirmPeerVerification(e:React.FormEvent){
     e.preventDefault();if(!session||!verification||verificationBusy||!selected)return;
     setVerificationBusy(true);
     try{const verified=await verifyPeerIdentity(session.username,verification.userId,verification.key,verificationInput.trim());
-      setPeerTrust(cur=>({...cur,[verification.key.device_id]:verified}));setVerification(null);setNotice("상대 장치 Identity 검증 완료");setSyncVersion(v=>v+1);
+      setPeerTrust(cur=>({...cur,[verification.key.device_id]:verified}));setVerification(null);setNotice("상대 장치의 안전번호를 확인했습니다.");setSyncVersion(v=>v+1);
     }catch(e){setVerificationError(String(e))}finally{setVerificationBusy(false)}
   }
 
-  async function buildEnvelopes(plaintext:string,messageType:"text"|"file"|"secret_text"|"secret_file",encryptedFileId:string|null=null,senderGateKey=secretGatePublic){
-    if(!session||!selected)throw new Error("대화를 선택하세요.");if(peerKeys.length===0)throw new Error("다른 참여자의 승인 장치가 없습니다.");
-    const changed=peerKeys.find(k=>peerTrust[k.device_id]?.status==="changed");if(changed)throw new Error("상대 장치 Identity가 변경되었습니다. 다시 검증하기 전에는 전송할 수 없습니다.");
-    if(messageType.startsWith("secret_")&&!allPeerDevicesVerified)throw new Error("비밀 메시지는 모든 상대 장치의 Safety Number 검증이 필요합니다.");
-    const logical=secureRandomId();const envelopes=[];
-    const destinations=[...peerKeys.map(key=>({key,userId:peerKeyOwners[key.device_id],own:false})),...ownKeys.filter(key=>key.device_id!==session.deviceId&&Boolean(key.device_public_key&&key.device_key_signature&&key.signed_prekey)).map(key=>({key,userId:session.userId,own:true}))];
+  async function buildEnvelopes(envelopes: DeviceEnvelope[], logical: string, plaintext:string,messageType:"text"|"file"|"secret_text"|"secret_file",encryptedFileId:string|null=null,senderGateKey=secretGatePublic){
+    if(!session||!selected)throw new Error("대화를 선택하세요.");if(!rosterCovered)throw new Error("모든 참여자의 승인 장치가 준비되어야 보낼 수 있습니다.");
+    const unverified=peerKeys.find(k=>peerTrust[k.device_id]?.status!=="verified");if(unverified)throw new Error("모든 상대 장치의 Safety Number를 검증해야 메시지를 보낼 수 있습니다.");
+    const syncKeys=verifiedSyncDevices(ownKeys,session.deviceId,peerTrust,messageType);
+    const destinations=[...peerKeys.map(key=>({key,userId:peerKeyOwners[key.device_id]})),...syncKeys.map(key=>({key,userId:session.userId}))];
     if(destinations.length>100)throw new Error("이 대화의 승인 장치가 100개를 초과했습니다. 사용하지 않는 장치를 폐기한 뒤 다시 시도하세요.");
-    for(const destination of destinations){let key=destination.key;if(!key.device_public_key||!key.device_key_signature||!key.signed_prekey)throw new Error(`${destination.own?"내 다른":"상대"} 장치 키 번들이 불완전합니다.`);
-      if(!await hasRatchetSession({username:session.username,conversationId:selected.conversation_id,localDeviceId:session.deviceId,remoteDeviceId:key.device_id})){key=await claimDevicePreKey(destination.userId,key.device_id,session);if(destination.own)setOwnKeys(cur=>cur.map(v=>v.device_id===key.device_id?key:v));else setPeerKeys(cur=>cur.map(v=>v.device_id===key.device_id?key:v))}
+    for(const destination of destinations){let key=destination.key;if(!key.device_public_key||!key.device_key_signature||!key.signed_prekey)throw new Error("상대 장치 키 번들이 불완전합니다.");
+      if(!await hasRatchetSession({username:session.username,conversationId:selected.conversation_id,localDeviceId:session.deviceId,remoteDeviceId:key.device_id})){const claimed = await claimDevicePreKey(destination.userId, key.device_id, session);
+        if (claimed.device_id !== key.device_id || claimed.identity_public_key !== key.identity_public_key
+          || claimed.device_public_key !== key.device_public_key) throw new Error("상대 장치 키가 바뀌었습니다. 안전번호를 다시 확인하세요.");
+        key = claimed;
+        if (activeSession.current?.deviceId === session.deviceId && selectedId.current === selected.conversation_id) {
+          setPeerKeys(current => current.map(item => item.device_id === key.device_id ? key : item));
+        }}
       const signed=key.signed_prekey;if(!signed||!key.device_public_key||!key.device_key_signature)throw new Error("Signed PreKey가 없습니다.");if(messageType.startsWith("secret_")){if(!key.secret_gate_public_key||!key.secret_gate_key_signature||!senderGateKey)throw new Error("비밀 수신 장치에 Arduino 비밀키가 설정되지 않았습니다.");await verifySecretGate(key.identity_public_key,key.device_id,key.secret_gate_public_key,key.secret_gate_key_signature)}const payload=messageType.startsWith("secret_")?JSON.stringify(await createSecretPayload(plaintext,key.secret_gate_public_key!,senderGateKey,`AKFES-SECRET:${selected.conversation_id}:${logical}:${key.device_id}`)):plaintext;
-      const enc=await encryptTextWithRatchet({username:session.username,plaintext:payload,peerUserId:destination.userId,peerIdentityPublicKey:key.identity_public_key,peerDevicePublicKey:key.device_public_key,peerDeviceKeySignature:key.device_key_signature,signedPrekeyId:signed.key_id,signedPrekeyPublicKey:signed.public_key,signedPrekeySignature:signed.signature,oneTimePrekey:key.one_time_prekey?{key_id:key.one_time_prekey.key_id,public_key:key.one_time_prekey.public_key,kind:"one_time"}:null,conversationId:selected.conversation_id,localDeviceId:session.deviceId,remoteDeviceId:key.device_id,logicalMessageId:logical,messageType,trustedOwnDevice:destination.own});
+      const enc=await encryptTextWithRatchet({username:session.username,plaintext:payload,peerUserId:destination.userId,peerIdentityPublicKey:key.identity_public_key,peerDevicePublicKey:key.device_public_key,peerDeviceKeySignature:key.device_key_signature,signedPrekeyId:signed.key_id,signedPrekeyPublicKey:signed.public_key,signedPrekeySignature:signed.signature,oneTimePrekey:key.one_time_prekey?{key_id:key.one_time_prekey.key_id,public_key:key.one_time_prekey.public_key,kind:"one_time"}:null,conversationId:selected.conversation_id,localDeviceId:session.deviceId,remoteDeviceId:key.device_id,logicalMessageId:logical,messageType});
       envelopes.push({logical_message_id:logical,recipient_device_id:key.device_id,ciphertext:enc.ciphertext,nonce:enc.nonce,message_type:messageType,e2ee_version:4 as const,signed_prekey_id:enc.signed_prekey_id,one_time_prekey_id:enc.one_time_prekey_id,message_number:enc.message_number,ratchet_session_id:enc.ratchet_session_id,ephemeral_public_key:enc.ephemeral_public_key,encrypted_file_id:encryptedFileId});
     }
     return envelopes;
   }
 
-  useEffect(()=>{if(!session||!selected)return;const timer=window.setTimeout(()=>{if(secretSend)clearDraft(session.userId,selected.conversation_id);else saveDraft(session.userId,selected.conversation_id,draft)},250);return()=>clearTimeout(timer)},[session,selected?.conversation_id,draft,secretSend]);
   useEffect(()=>{if(!selected||!window.matchMedia("(max-width: 700px)").matches)return;const panel=document.querySelector<HTMLElement>(".chat-panel");if(!panel)return;let startX=0,startY=0,tracking=false;const begin=(event:TouchEvent)=>{const touch=event.touches[0];if(!touch||touch.clientX>28)return;startX=touch.clientX;startY=touch.clientY;tracking=true};const finish=(event:TouchEvent)=>{if(!tracking)return;tracking=false;const touch=event.changedTouches[0];if(touch&&touch.clientX-startX>72&&Math.abs(touch.clientY-startY)<60)chooseConversation(null)};panel.addEventListener("touchstart",begin,{passive:true});panel.addEventListener("touchend",finish,{passive:true});return()=>{panel.removeEventListener("touchstart",begin);panel.removeEventListener("touchend",finish)}},[selected?.conversation_id]);
 
-  async function submitMessage(e:React.FormEvent){e.preventDefault();if(!session||!selected||busy)return;if(!draft.trim()&&!selectedFile)return;const text=draft.trim(),file=selectedFile;let pendingFileId:string|null=null;setBusy(true);setSendState("encrypting");try{
-    if(!conversationAccepted)throw new Error("상대방이 대화 요청을 수락해야 합니다.");if(!peerKeysStable)throw new Error("상대 장치 키가 준비되지 않았거나 변경되었습니다.");if(secretSend&&!allPeerDevicesVerified)throw new Error("비밀 메시지는 상대 장치 안전번호 확인이 필요합니다.");const senderGateKey=secretSend?await unlockSecret():secretGatePublic;let content=text;let kind:"text"|"file"|"secret_text"|"secret_file"=secretSend?"secret_text":"text";let fileEnvelope:FileMessageEnvelope|undefined;
-    if(file){if(file.size>25*1024*1024)throw new Error("파일은 25 MiB 이하만 보낼 수 있습니다.");const ef=await encryptFileBytes(new Uint8Array(await file.arrayBuffer()));setSendState("uploading");const upload=await uploadEncryptedFile(selected.conversation_id,Uint8Array.from(atob(ef.ciphertext),c=>c.charCodeAt(0)),session);pendingFileId=upload.file_id;fileEnvelope={kind:"file",fileId:upload.file_id,fileName:safeFileName(file.name),mimeType:file.type||"application/octet-stream",size:file.size,sha256:ef.sha256,fileKey:ef.fileKey,fileNonce:ef.nonce};content=JSON.stringify(fileEnvelope);kind=secretSend?"secret_file":"file"}
-    const envelopes=await buildEnvelopes(content,kind,fileEnvelope?.fileId??null,senderGateKey);setSendState("sending");const wires=await sendMessageBatch(selected.conversation_id,envelopes,session);const first=wires[0];if(first)setMessages(cur=>[...cur,{...first,plaintext:fileEnvelope?.fileName??text,fileEnvelope}]);setDraft("");clearDraft(session.userId,selected.conversation_id);setSelectedFile(null);setSendState("idle");void refreshConversations();
-    pendingFileId=null;
-  }catch(e){setSendState("failed");if(pendingFileId)try{await discardEncryptedFile(pendingFileId,session)}catch{/* committed files and transient cleanup failures are handled safely by the server */}setNotice(`전송 실패 · 내용은 보존되었습니다: ${friendlyError(e)}`)}finally{setBusy(false)}}
-  async function downloadFile(m:ChatMessage){if(!session||!m.fileEnvelope)return;setBusy(true);try{const encrypted=await downloadEncryptedFile(m.fileEnvelope.fileId,session);const plain=await decryptFileBytes({ciphertextB64:bytesToBase64(encrypted),nonceB64:m.fileEnvelope.fileNonce,fileKeyB64:m.fileEnvelope.fileKey,sha256B64:m.fileEnvelope.sha256});const blob=new Blob([plain],{type:m.fileEnvelope.mimeType||"application/octet-stream"});const u=URL.createObjectURL(blob);const a=document.createElement("a");a.href=u;a.download=safeFileName(m.fileEnvelope.fileName);a.rel="noopener";a.style.display="none";document.body.appendChild(a);a.click();a.remove();window.setTimeout(()=>URL.revokeObjectURL(u),60000)}catch(e){setNotice(`파일 검증/복호화 실패: ${String(e)}`)}finally{setBusy(false)}}
+  function finishDelivery(conversationId: string, attempt: DeliveryAttempt, userId: string) {
+    if (attempt.attachmentId) {
+      setDraftFiles(files => withoutDraftFiles(files, (id, entry) => id === conversationId && entry.id === attempt.attachmentId));
+    }
+    const matchesSavedDraft = attempt.attachmentId || attempt.secret || loadDraft(userId, conversationId) === attempt.draft;
+    if (matchesSavedDraft && loadDraftReply(userId, conversationId) === attempt.replyKey) {
+      if (!attempt.attachmentId && !attempt.secret) clearDraft(userId, conversationId);
+      saveDraftReply(userId, conversationId, null);
+    }
+    setDeliveryAttempts(current => {
+      if (current.get(conversationId)?.id !== attempt.id) return current;
+      const next = new Map(current);
+      next.delete(conversationId);
+      return next;
+    });
+    if (selectedId.current === conversationId) {
+      if (!attempt.attachmentId) setDraft(current => current === attempt.draft ? "" : current);
+      if (attempt.attachmentId || draft === attempt.draft) setDraftReplyKey(current => current === attempt.replyKey ? null : current);
+      setSendState("idle");
+      setForgetDeliveryPrompt(null);
+    }
+  }
+
+  async function reconcileDelivery(retry: boolean) {
+    if (!session || !selected || !pendingDelivery || busy || deliveryOperation.current) return;
+    if (retry && pendingDelivery.secret) return;
+    const conversationId = selected.conversation_id;
+    const attempt = pendingDelivery;
+    const epoch = sessionEpoch.current;
+    const operation = Symbol();
+    deliveryOperation.current = operation;
+    setBusy(true);
+    setDeliveryAction(retry ? "retry" : "check");
+    try {
+      let status: Awaited<ReturnType<typeof messageDeliveryStatus>>;
+      try {
+        status = await messageDeliveryStatus(conversationId, attempt.id, session);
+      } catch (error) {
+        if (!(error instanceof HttpResponseError) || (error.status !== 404 && error.status !== 405)) throw error;
+        const history = await getMessages(conversationId, session);
+        status = history.messages.some(message => message.conversation_id === conversationId
+          && message.sender_device_id === session.deviceId && message.logical_message_id === attempt.id)
+          ? "committed" : "not_found";
+      }
+      if (sessionEpoch.current !== epoch) return;
+      if (status === "not_found") {
+        if (!retry) {
+          setNotice("서버에서 아직 이 전송을 확인하지 못했습니다.");
+          return;
+        }
+        if (!conversationAccepted || !peerKeysStable || selectedId.current !== conversationId) {
+          throw new Error("상대 장치의 안전번호와 대화 상태를 먼저 확인하세요.");
+        }
+        const owners = [...new Set([...attempt.recipients.values()].map(key => key.owner))];
+        const keyGroups = await Promise.all(owners.map(async owner => [owner, await getUserKeys(owner, session)] as const));
+        const keysByOwner = new Map(keyGroups);
+        for (const [id, expected] of attempt.recipients) {
+          const key = keysByOwner.get(expected.owner)?.find(device => device.device_id === id);
+          if (!key || key.identity_public_key !== expected.identity || key.device_public_key !== expected.device
+            || (await peerIdentityStatus(session.username, expected.owner, key)).status !== "verified") {
+            throw new Error("전송 대상 장치가 바뀌었습니다. 현재 안전번호를 확인한 뒤 새로 작성하세요.");
+          }
+        }
+        if (sessionEpoch.current !== epoch || selectedId.current !== conversationId) return;
+        confirmedSend(await sendMessageBatch(conversationId, attempt.envelopes, session), attempt, conversationId, session.deviceId);
+      }
+      if (sessionEpoch.current !== epoch) return;
+      finishDelivery(conversationId, attempt, session.userId);
+      setNotice("서버에서 메시지 전송을 확인했습니다.");
+      void refreshConversations();
+      setSyncVersion(value => value + 1);
+    } catch (error) {
+      if (sessionEpoch.current === epoch) {
+        if(error instanceof HttpResponseError && error.status===412){
+          setSyncVersion(value=>value+1);
+          setNotice("대화 참여 장치가 바뀌었습니다. 기존 전송 상태를 확인한 뒤 새 장치의 안전번호를 확인하세요.");
+        } else setNotice(`전송을 확인하지 못했습니다: ${friendlyError(error)}`);
+      }
+    } finally {
+      if (deliveryOperation.current === operation) {
+        deliveryOperation.current = null;
+        setDeliveryAction(null);
+        setBusy(false);
+      }
+    }
+  }
+
+  async function stopCheckingDelivery() {
+    if (!session || !selected || !pendingDelivery || busy || deliveryOperation.current) return;
+    const conversationId = selected.conversation_id;
+    const attempt = pendingDelivery;
+    const operation = Symbol();
+    deliveryOperation.current = operation;
+    const epoch = sessionEpoch.current;
+    setBusy(true);
+    try {
+      await retireNewOutboundSessions(conversationId, attempt.envelopes, session);
+      if (sessionEpoch.current !== epoch) return;
+      setDeliveryAttempts(current => {
+        if (current.get(conversationId)?.id !== attempt.id) return current;
+        const next = new Map(current);
+        next.delete(conversationId);
+        return next;
+      });
+      setForgetDeliveryPrompt(null);
+    } catch (error) {
+      if (sessionEpoch.current === epoch) setNotice(`추적 종료 실패: ${friendlyError(error)}`);
+    } finally {
+      if (deliveryOperation.current === operation) {
+        deliveryOperation.current = null;
+        setBusy(false);
+      }
+    }
+  }
+
+  async function submitMessage(event: React.FormEvent) {
+    event.preventDefault();
+    if (!session || !selected || busy || deliveryOperation.current || pendingDelivery || attachmentTooLarge || (!draft.trim() && !selectedFile)) return;
+    if (deliveryAttempts.size >= MAX_PENDING_DELIVERIES) {
+      setNotice("확인이 필요한 전송이 많습니다. 기존 전송을 먼저 확인하세요.");
+      return;
+    }
+    const operation = Symbol();
+    deliveryOperation.current = operation;
+    const epoch = sessionEpoch.current;
+    const conversationId = selected.conversation_id;
+    const text = draft.trim();
+    const file = selectedFile;
+    const replyTo = draftReplySource && !secretSend ? {
+      senderDeviceId: draftReplySource.sender_device_id, logicalMessageId: draftReplySource.logical_message_id,
+    } : null;
+    const sameAccount = () => sessionEpoch.current === epoch;
+    const sameConversation = () => sameAccount() && selectedId.current === conversationId;
+    let pendingFileId: string | null = null;
+    let submitted: DeliveryAttempt | undefined;
+    const envelopes: DeviceEnvelope[] = [];
+    setBusy(true);
+    setSendState("encrypting");
+    try {
+      if (!conversationAccepted || !peerKeysStable) throw new Error("상대 장치와 전송 준비 상태를 다시 확인하세요.");
+      if (secretSend && !allPeerDevicesVerified) throw new Error("비밀 메시지는 상대 장치 안전번호 확인이 필요합니다.");
+      const senderGateKey = secretSend ? await unlockSecret() : secretGatePublic;
+      if (!sameAccount()) return;
+      if (draftReplyKey && !replyTo) throw new Error("답장 원문을 불러오거나 답장을 취소한 뒤 보내세요.");
+      const logical = secureRandomId();
+      let content = secretSend || file ? text : encodeTextReply(text, replyTo, logical);
+      let kind: "text" | "file" | "secret_text" | "secret_file" = secretSend ? "secret_text" : "text";
+      let fileEnvelope: FileMessageEnvelope | undefined;
+      if (file) {
+        const encrypted = await encryptFileBytes(new Uint8Array(await file.arrayBuffer()));
+        if (!sameAccount()) return;
+        if (sameConversation()) setSendState("uploading");
+        const upload = await uploadEncryptedFile(conversationId, Uint8Array.from(atob(encrypted.ciphertext), char => char.charCodeAt(0)), session);
+        pendingFileId = upload.file_id;
+        fileEnvelope = {
+          kind: "file", fileId: upload.file_id, fileName: safeFileName(file.name),
+          mimeType: file.type || "application/octet-stream", size: file.size,
+          sha256: encrypted.sha256, fileKey: encrypted.fileKey, fileNonce: encrypted.nonce,
+        };
+        content = JSON.stringify(replyTo ? { ...fileEnvelope, akfesReply: encodeReplyToken(replyTo, logical) } : fileEnvelope);
+        kind = secretSend ? "secret_file" : "file";
+      }
+      if (!sameAccount()) return;
+      await buildEnvelopes(envelopes, logical, content, kind, fileEnvelope?.fileId ?? null, senderGateKey);
+      if (!sameAccount()) return;
+      const recipients: DeliveryAttempt["recipients"] = new Map();
+      for (const envelope of envelopes) {
+        const key = [...peerKeys, ...ownKeys].find(device => device.device_id === envelope.recipient_device_id);
+        const owner = key && peerKeyOwners[key.device_id];
+        if (!key || !owner) throw new Error("전송 대상 장치 정보를 찾을 수 없습니다.");
+        recipients.set(key.device_id, { owner, identity: key.identity_public_key, device: key.device_public_key });
+      }
+      if (sameConversation()) setSendState("sending");
+      submitted = { id: envelopes[0].logical_message_id, envelopes, recipients, draft: file ? "" : draft,
+        replyKey: draftReplyKey, attachmentId: selectedAttachment?.id ?? null, secret: secretSend };
+      const sent = confirmedSend(await sendMessageBatch(conversationId, envelopes, session), submitted, conversationId, session.deviceId);
+      pendingFileId = null;
+      if (!sameAccount()) return;
+      finishDelivery(conversationId, submitted, session.userId);
+      if (sameConversation()) {
+        setMessages(current => current.some(message => rowKey(message) === rowKey(sent))
+          ? current : [...current, { ...sent, plaintext: fileEnvelope?.fileName ?? text, fileEnvelope, replyTo: replyTo ?? undefined }]);
+      }
+      void refreshConversations();
+    } catch (error) {
+      const unknown = submitted && uncertainSendError(error) ? submitted : null;
+      // A request can still be committing after a transport or upstream error.
+      // Keep its upload available and let the server expire it if unreferenced.
+      if (unknown) pendingFileId = null;
+      if (sameAccount()) await retireNewOutboundSessions(conversationId, envelopes, session).catch(() => {});
+      if (!sameAccount()) return;
+      const rosterChanged=error instanceof HttpResponseError && error.status===412;
+      if (sameConversation()) {
+        setSendState(unknown ? "idle" : "failed");
+        if(rosterChanged){setPeerLoadError("대화 참여자의 장치가 바뀌었습니다.");setSyncVersion(value=>value+1)}
+      }
+      setNotice(unknown ? "전송 결과를 확인하지 못했습니다. 대화의 전송 상태를 확인하세요."
+        : rosterChanged ? "대화 참여자의 장치가 바뀌었습니다. 안전번호를 확인한 뒤 다시 보내세요. 작성한 내용은 보존했습니다."
+        : `전송 실패 · 내용은 보존되었습니다: ${friendlyError(error)}`);
+      if (unknown) {
+        setDeliveryAttempts(current => new Map(current).set(conversationId, unknown));
+        void refreshConversations();
+        setSyncVersion(value => value + 1);
+      }
+    } finally {
+      // The discard endpoint checks whether a message already references the upload.
+      if (pendingFileId) void discardEncryptedFile(pendingFileId, session).catch(() => {});
+      if (deliveryOperation.current === operation) {
+        deliveryOperation.current = null;
+        if (sameAccount()) setBusy(false);
+      }
+    }
+  }
+  async function downloadFile(message: ChatMessage) {
+    const file = message.fileEnvelope;
+    if (!session || !file || busy) return;
+    const epoch = sessionEpoch.current;
+    setBusy(true);
+    try {
+      const encrypted = await downloadEncryptedFile(file.fileId, session);
+      if (sessionEpoch.current !== epoch) return;
+      const plaintext = await decryptFileBytes({
+        ciphertextB64: bytesToBase64(encrypted), nonceB64: file.fileNonce,
+        fileKeyB64: file.fileKey, sha256B64: file.sha256,
+      });
+      if (sessionEpoch.current !== epoch) return;
+      const mimeType = file.mimeType || "application/octet-stream";
+      const fileName = safeFileName(file.fileName);
+      if (isAndroidApp) {
+        if (await saveAndroidDocument(fileName, mimeType, bytesToBase64(plaintext)) && sessionEpoch.current === epoch) {
+          setNotice("파일을 저장했습니다.");
+        }
+        return;
+      }
+      const url = URL.createObjectURL(new Blob([plaintext], { type: mimeType }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = fileName;
+      link.rel = "noopener";
+      link.style.display = "none";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch (error) {
+      if (sessionEpoch.current === epoch) setNotice(`파일 열기 또는 저장 실패: ${friendlyError(error)}`);
+    } finally {
+      if (sessionEpoch.current === epoch) setBusy(false);
+    }
+  }
   async function viewSecretFile(m:ChatMessage){if(!session||!m.fileEnvelope)return;if(secretAccessUntil<=Date.now()||!secretGatePrivate){setNotice("Arduino PIN으로 비밀 내용을 먼저 여세요.");return}setBusy(true);try{const encrypted=await downloadEncryptedFile(m.fileEnvelope.fileId,session);const plain=await decryptFileBytes({ciphertextB64:bytesToBase64(encrypted),nonceB64:m.fileEnvelope.fileNonce,fileKeyB64:m.fileEnvelope.fileKey,sha256B64:m.fileEnvelope.sha256});const blob=new Blob([plain],{type:m.fileEnvelope.mimeType});const url=URL.createObjectURL(blob);setSecretPreview(old=>{if(old)URL.revokeObjectURL(old.url);return{url,name:m.fileEnvelope!.fileName,mime:m.fileEnvelope!.mimeType}})}catch(e){setNotice(`비밀 첨부 복호화 실패: ${String(e)}`)}finally{setBusy(false)}}
 
   const keypadActionKeys=[...keypadKeymap].filter(key=>/^[A-D*#]$/.test(key));
@@ -369,55 +1513,438 @@ function App(){
     </details>
   </div>;
 
-  if(!compatibility)return <main className="auth-shell"><section className="auth-card compatibility-card" role="status"><div className="brand-mark">A</div><h1>실행 환경 확인 중</h1><p className="notice">이 기기에서 안전한 암호화와 실시간 연결을 사용할 수 있는지 확인합니다.</p></section></main>;
-  if(compatibility.blocking.length>0)return <main className="auth-shell"><section className="auth-card compatibility-card" role="alert"><div className="brand-mark">A</div><h1>이 환경에서는 안전하게 실행할 수 없습니다</h1><p>다음 필수 기능을 사용할 수 없습니다.</p><ul>{compatibility.blocking.map(item=><li key={item}>{item}</li>)}</ul><p className="notice">브라우저를 최신 Chrome, Edge, Firefox 또는 Safari로 업데이트하고 HTTPS 주소로 접속하세요. Arduino 펌웨어 설정은 Windows 앱에서만 지원합니다.</p><button className="primary" onClick={()=>location.reload()}>환경을 바꾼 뒤 다시 확인</button></section></main>;
+  if(!compatibility)return <main className="auth-shell"><section className="auth-card compatibility-card" role="status"><BrandMark className="brand-mark"/><h1>실행 환경 확인 중</h1><p className="notice">이 기기에서 안전한 암호화와 실시간 연결을 사용할 수 있는지 확인합니다.</p></section></main>;
+  if(compatibility.blocking.length>0)return <main className="auth-shell"><section className="auth-card compatibility-card" role="alert"><BrandMark className="brand-mark"/><h1>이 환경에서는 안전하게 실행할 수 없습니다</h1><p>다음 필수 기능을 사용할 수 없습니다.</p><ul>{compatibility.blocking.map(item=><li key={item}>{item}</li>)}</ul><p className="notice">브라우저를 최신 Chrome, Edge, Firefox 또는 Safari로 업데이트하고 HTTPS 주소로 접속하세요. Arduino 펌웨어 설정은 Windows 앱에서만 지원합니다.</p><button className="primary" onClick={()=>location.reload()}>환경을 바꾼 뒤 다시 확인</button></section></main>;
   const capabilities=compatibility.capabilities;
 
-  if(!session)return <main className="auth-shell"><section className="auth-card">
-    <div className="auth-brand"><div className="brand-mark">A</div><div><h1>AKFES</h1><p>가볍게 시작하고, 중요한 대화는 안전하게.</p></div></div>
-    <div className="auth-mode-tabs" role="group" aria-label="계정 시작 방법"><button type="button" aria-pressed={authMode==="login"} className={authMode==="login"?"selected":""} onClick={()=>setAuthMode("login")}>로그인</button><button type="button" aria-pressed={authMode==="register"} className={authMode==="register"?"selected":""} onClick={()=>setAuthMode("register")}>회원가입</button></div>
+  if (!session) {
+    const usernameField = registrationField("username");
+    const passwordField = registrationField("password");
+    const inviteField = registrationField("invite");
+    return <main className="auth-shell workspace-auth">
+    <div className="auth-spread">
+    <aside className="workspace-welcome" aria-label="AKFES Messenger">
+      <img className="auth-sculpture" src="/brand/akfes-sculpture.jpg" width="960" height="1199" alt="" draggable={false}/>
+      <div className="auth-wordmark"><strong>AKFES</strong><span>Messenger</span></div>
+      <p className="workspace-welcome-footer"><ShieldCheck size={16}/>메시지와 파일은 종단간 암호화로 보호됩니다.</p>
+    </aside>
+    <section className="auth-card">
+    <h1 className="workspace-auth-heading">{authMode === "login" ? "로그인" : "계정 만들기"}</h1>
+    {contactIntent && <ContactLinkNotice kind={contactIntent.kind} handle={contactHandle} surface="auth"
+      authMode={authMode} onDismiss={clearContactLink}/>}
+    {androidConnection.enabled && <AndroidConnectionCard {...androidConnection}/>}
+    <div className="auth-mode-tabs" role="group" aria-label="계정 시작 방법"><button type="button" aria-pressed={authMode==="login"} className={authMode==="login"?"selected":""} disabled={busy} onClick={()=>switchAuthMode("login")}>로그인</button><button type="button" aria-pressed={authMode==="register"} className={authMode==="register"?"selected":""} disabled={busy} onClick={()=>switchAuthMode("register")}>회원가입</button></div>
     {authMode==="register"&&<p className="auth-helper">중간에 멈췄다면 같은 아이디·비밀번호로 가입을 이어갈 수 있습니다.</p>}
-    <form onSubmit={submitAuth}>{apiIsConfigurable()&&<label>개발 서버<input value={serverUrl} onChange={e=>setServerUrl(e.target.value)}/></label>}<label>아이디<input value={username} onChange={e=>setUsername(e.target.value)} autoComplete="username" autoFocus required placeholder="사용자 아이디"/></label><label>비밀번호<input type={showPassword?"text":"password"} value={password} onChange={e=>setPassword(e.target.value)} minLength={10} autoComplete={authMode==="login"?"current-password":"new-password"} required placeholder="10자 이상"/></label><div className="auth-options"><label><input type="checkbox" checked={rememberUsername} onChange={e=>setRememberUsername(e.target.checked)}/>아이디 기억</label><label><input type="checkbox" checked={showPassword} onChange={e=>setShowPassword(e.target.checked)}/>비밀번호 표시</label></div>{authMode==="register"&&<label>초대 코드<input value={inviteCode} onChange={e=>setInviteCode(e.target.value)} autoComplete="off" required placeholder="초대 코드 입력"/></label>}<button className="primary auth-submit" disabled={busy}>{busy?"처리 중…":authMode==="login"?"로그인":"계정 만들기"}</button></form>
-    {!desktop&&<details className="auth-security-note"><summary>비밀 대화와 Arduino 안내</summary><p>일반 채팅은 웹에서 바로 사용할 수 있습니다. Arduino는 비밀 대화를 열 때만 연결하며, 펌웨어 설정은 Windows 앱에서 진행합니다.</p></details>}
+    <form onSubmit={submitAuth} noValidate={registering}>
+      {apiIsConfigurable()&&<label>개발 서버<input value={serverUrl} onChange={e=>setServerUrl(e.target.value)}/></label>}
+      <div className="auth-input-group">
+        <label>아이디<input {...usernameField.props} value={username} onChange={e=>setUsername(e.target.value)} autoComplete="username" autoCapitalize="none" spellCheck={false} autoFocus required placeholder="사용자 아이디"/></label>
+        {usernameField.hint}
+      </div>
+      <div className="auth-input-group">
+        <label>비밀번호<input {...passwordField.props} type={showPassword?"text":"password"} value={password} onChange={e=>setPassword(e.target.value)} minLength={10} autoComplete={registering?"new-password":"current-password"} required placeholder="10자 이상"/></label>
+        {passwordField.hint}
+      </div>
+      <div className="auth-options">
+        <label><input type="checkbox" checked={rememberUsername} onChange={e=>setRememberUsername(e.target.checked)}/>아이디 기억</label>
+        <label><input type="checkbox" checked={showPassword} onChange={e=>setShowPassword(e.target.checked)}/>비밀번호 표시</label>
+      </div>
+      {registering && <div className="auth-input-group">
+        <label>초대 코드<input {...inviteField.props} value={inviteCode} onChange={e=>setInviteCode(e.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} required placeholder="초대 코드 입력"/></label>
+        {inviteField.hint}
+      </div>}
+      {registering && registrationFeedback && <p className="registration-feedback" role="alert">{registrationFeedback}</p>}
+      <button className="primary auth-submit" disabled={busy || (androidConnection.enabled && androidConnection.status !== "ready")}>{busy?"처리 중…":registering?"계정 만들기":"로그인"}</button>
+    </form>
+    {!desktop&&!isAndroidApp&&<details className="auth-security-note"><summary>비밀 대화와 Arduino 안내</summary><p>일반 채팅은 웹에서 바로 사용할 수 있습니다. Arduino는 비밀 대화를 열 때만 연결하며, 펌웨어 설정은 Windows 앱에서 진행합니다.</p></details>}
     {revokedBindingDetected&&<section className="revoked-recovery"><strong>이 PC는 폐기된 장치입니다</strong><p>폐기 자체는 취소되지 않습니다. 이 PC를 새 장치로 등록해 로그인할 수 있습니다.</p><button className="primary" onClick={()=>void registerRevokedComputerAgain()} disabled={busy}>이 PC를 새 장치로 다시 등록</button></section>}
     {notice&&<p className="auth-notice" role="status">{notice}</p>}
-  </section></main>;
-  if(approvalRequired&&!desktop)return <main className="auth-shell"><section className="auth-card"><h1>웹 장치 승인 대기</h1><p className="notice">비밀번호만으로 새 웹 브라우저를 신뢰하지 않습니다.</p><p className="notice">장치 ID: <code>{session.deviceId}</code></p><p className="warning">승인 확인 코드: <strong>{approvalCode||"확인 불가"}</strong></p><p>승인 화면에 같은 코드가 표시되는지 확인한 뒤 이 <b>AKFES Web</b> 장치를 Arduino로 승인하세요.</p>{bootstrapRequired&&<p className="warning">첫 장치는 웹에서 승인할 수 없습니다. Windows 앱으로 먼저 계정을 만들고 Arduino 최초 승인을 완료하세요.</p>}<button className="primary" onClick={()=>{lockCryptoProfile();setSession(null);setApprovalRequired(false)}}>승인 후 다시 로그인</button><p>{notice}</p></section></main>;
+  </section></div></main>;
+  }
+  if (approvalRequired && (!bootstrapRequired || !desktop)) return (
+    <main className="auth-shell"><section className="auth-card">
+      <BrandMark className="brand-mark"/>
+      <h1>{isAndroidApp ? "Android 장치 승인 대기" : desktop ? "장치 승인 대기" : "웹 장치 승인 대기"}</h1>
+      {bootstrapRequired ? <p>이 서버는 첫 장치를 등록할 때 Arduino를 확인합니다. Windows 앱에서 계정의 첫 장치 승인을 완료하세요.</p>
+        : <>
+          <p>새 장치 <small>{session.deviceId}</small></p>
+          <div>승인 확인 코드 <code className="approval-code" aria-label="승인 확인 코드">{approvalCode || "확인 불가"}</code></div>
+          {trustedApproval ? <>
+            <p>이미 로그인한 내 장치에서 <b>메뉴 → 신뢰 장치 → 이 장치 승인</b>을 여세요. 여기에 표시된 코드와 계정 비밀번호를 입력하고 승인하세요.</p>
+            <button type="button" className="link" onClick={() => void refreshApprovalCode()} disabled={busy}>확인 코드 새로고침</button>
+          </> : <p>이 서버는 새 장치를 등록할 때 Arduino를 확인합니다. 승인된 데스크톱 앱의 신뢰 장치 목록에서 코드를 비교한 뒤 승인하세요.</p>}
+        </>}
+      <button className="primary" type="button" onClick={backToLogin}>승인 후 다시 로그인</button>
+      {notice && <p role="status">{notice}</p>}
+    </section></main>
+  );
   if(approvalRequired)return <main className="auth-shell"><section className="auth-card keypad-auth-card"><h1>장치 승인 대기</h1><p className="notice">비밀번호만으로 새 장치를 신뢰하지 않습니다.</p><p className="notice">지원되는 Arduino가 한 대만 연결되었을 때에만 자동으로 선택합니다.</p><p className="warning">승인 확인 코드: <strong>{approvalCode||"확인 불가"}</strong></p><button className="link" onClick={()=>void refreshArduinoPorts()} disabled={arduinoBusy||arduinoDetecting}>{arduinoDetecting?"Arduino 찾는 중...":"Arduino 다시 찾기"}</button>{bootstrapRequired&&<div className="pin-panel"><strong>Arduino 키패드 PIN 설정</strong><p>앱에는 PIN을 입력하지 않습니다. 펌웨어가 올라간 뒤 키패드에서 새 PIN을 두 번 입력합니다.</p>{keypadSettings}</div>}{bootstrapRequired&&<button className="primary" onClick={()=>void bootstrap()} disabled={arduinoBusy||arduinoDetecting}>{arduinoBusy?"Arduino 설정 중...":"Arduino 자동 설정 및 첫 장치 승인"}</button>}<p className="notice">{arduinoStatus}</p><button className="link" onClick={()=>{lockCryptoProfile();setSession(null)}}>로그인 화면으로</button><p>{notice}</p></section></main>;
 
-  if(adminMode&&session){if(!adminChecked)return <main className="auth-shell"><section className="auth-card"><h1>관리자 권한 확인 중</h1><p className="notice">현재 계정의 관리 권한을 확인하고 있습니다.</p></section></main>;if(isAdmin)return <AdminPanel session={session} onClose={()=>{history.pushState({},"","/");setAdminMode(false)}}/>;return <main className="auth-shell"><section className="auth-card"><h1>관리자 권한 없음</h1><p className="warning">이 계정은 관리자 목록에 등록되어 있지 않습니다.</p><button className="primary" onClick={()=>{history.pushState({},"","/");setAdminMode(false)}}>메신저로 돌아가기</button></section></main>}
-  return <main className={`messenger-shell ${selected?"chat-selected":""}`}>
+  if (adminMode && session) {
+    const closeAdmin = () => { history.pushState({}, "", "/"); setAdminMode(false); };
+    if (isAdmin) return <AdminPanel key={`${session.userId}:${session.deviceId}`} session={session} onClose={closeAdmin}/>;
+    return <main className="auth-shell"><section className="auth-card">
+      <h1>{adminAccessState === "checking" ? "관리자 권한 확인 중" : adminAccessState === "denied" ? "관리자 권한 없음" : "관리자 권한 확인 실패"}</h1>
+      {adminAccessState === "denied" && <p className="warning">이 계정은 관리자 목록에 등록되어 있지 않습니다.</p>}
+      {adminAccessState === "unavailable" && <button className="primary" onClick={() => {
+        setAdminAccess(null); setAdminCheckRevision(value => value + 1);
+      }}>다시 확인</button>}
+      <button onClick={closeAdmin}>메신저로 돌아가기</button>
+    </section></main>;
+  }
+  const renderRealtimeStatus = (chat = false) => (
+    <div className={`connection-banner${chat ? " android-chat-connection" : ""}`}>
+      <span role="status">{wsState === "connecting" ? "서버에 연결하는 중입니다…" : "연결이 끊겼습니다. 작성 중인 메시지는 그대로 유지됩니다."}</span>
+      <button type="button" disabled={wsState === "connecting"} onClick={() => {
+        setWsState("connecting"); setWsRetryNonce(value => value + 1);
+      }}>{wsState === "connecting" ? "연결 중" : "다시 연결"}</button>
+    </div>
+  );
+
+  const statusNotice = notice && <div className="toast" role="status" aria-live="polite">
+    <span>{notice}</span>
+    <button type="button" aria-label="알림 닫기" onClick={() => setNotice("")}>×</button>
+  </div>;
+
+  const returnRoom = returnRoomId ? conversations.find(room => room.conversation_id === returnRoomId) : null;
+  function emptyInboxContents(username: string) {
+    if (search.trim()) {
+      if (userSearchState !== "idle") return null;
+      return <><strong>일치하는 대화가 없습니다</strong>
+        <button type="submit" className="directory-lookup" form="inbox-directory-search">이 아이디 검색</button></>;
+    }
+    if (inboxLoadState === "error") return <><strong>대화 목록을 불러오지 못했습니다</strong>
+      <button type="button" onClick={() => void refreshConversations()}>목록 다시 불러오기</button></>;
+    if (inboxLoadState === "loading") return <span role="status">대화 목록을 불러오는 중…</span>;
+    if (conversationView === "archived") return <><strong>보관된 대화가 없습니다</strong><span>대화를 보관하면 이곳에서 다시 찾을 수 있습니다.</span></>;
+    if (conversationView === "groups") return <strong>아직 그룹 대화가 없습니다</strong>;
+    if (conversationView === "unread") return <><strong>모든 메시지를 읽었습니다</strong><span>새 메시지가 오면 이곳에 표시됩니다.</span></>;
+    if (conversations.length) return <><strong>대화 목록이 비어 있습니다</strong><span>보관한 대화는 보관함에서 열 수 있습니다.</span></>;
+    return <>
+      <strong>아직 대화가 없습니다</strong>
+      <span>친구의 @아이디를 찾거나 내 아이디를 친구에게 알려주세요.</span>
+      <button type="button" className="first-contact-search" onClick={() => searchInputRef.current?.focus()}>
+        <MagnifyingGlass size={16}/>친구 아이디 찾기
+      </button>
+      <ShareHandle username={username}/>
+    </>;
+  }
+
+  return <main className={`messenger-shell community-workspace ${selected?"chat-selected":""}`}>
     <aside className="sidebar">
-      <header className="sidebar-header">
-        <div className="sidebar-identity"><ProfileAvatar session={session} userId={session.userId} label={session.username}/><div><strong>{session.username}{totalUnread>0&&<span className="unread-total">{totalUnread>99?"99+":totalUnread}</span>}</strong><span className={`status ${wsState}`}>{wsState==="online"?"온라인":wsState==="connecting"?"연결 중":"오프라인"}</span></div></div>
-        <button className="menu-trigger" aria-expanded={showMainMenu} onClick={()=>setShowMainMenu(v=>!v)}>메뉴</button>
+      <header className={workspaceId ? "sidebar-header space-server-header" : "sidebar-header"}>
+        <div className="sidebar-identity">
+          <h1><BrandMark className="inbox-heading-mark"/>{workspaceId ? <bdi>{activeServer?.name || "서버"}</bdi> : "대화"}{!workspaceId && totalUnread > 0 && <b className="unread-total" aria-label={`안 읽은 메시지 ${totalUnread}개`}>{totalUnread > 99 ? "99+" : totalUnread}</b>}</h1>
+          <div className="inbox-account">{activeServer ? <span>멤버 {activeServer.member_count}명</span> : <bdi>@{session.username}</bdi>}<span className={`status ${wsState}`}>{wsState === "online" ? "온라인" : wsState === "connecting" ? "연결 중" : "오프라인"}</span></div>
+        </div>
+        <button type="button" className="menu-trigger account-menu" aria-label="메뉴" title="계정 메뉴" aria-expanded={showMainMenu} onClick={() => setShowMainMenu(v => !v)}>
+          <ProfileAvatar session={session} userId={session.userId} label={session.username}/><DotsThree size={18}/>
+        </button>
         {showMainMenu&&<div className="popover-menu sidebar-menu">
-          <span className="menu-section">계정</span><button onClick={()=>{setShowMainMenu(false);setShowProfile(true)}}>프로필</button><button onClick={()=>{setShowMainMenu(false);setShowSocial(true)}}>친구 · 그룹 · 서버</button>{capabilities.notifications&&notificationPermission!=="granted"&&<button onClick={()=>{setShowMainMenu(false);void enableNotifications()}}>알림 켜기</button>}<span className="menu-section">보안</span><button onClick={()=>{setShowMainMenu(false);void refreshDevices()}}>신뢰 장치</button><button onClick={()=>{setShowMainMenu(false);setShowArduino(true);if(desktop)void refreshArduinoPorts()}}>Arduino 보안</button>{isAdmin&&<button onClick={()=>{setShowMainMenu(false);history.pushState({},"","/admin");setAdminMode(true)}}>관리자 패널</button>}<button className="menu-danger" onClick={()=>void performLogout()}>로그아웃</button>
+          <span className="menu-section">계정</span>
+          <ShareHandle key={session.userId + ":" + session.deviceId} username={session.username} session={session}/>
+          <button onClick={()=>{setShowMainMenu(false);setShowProfile(true)}}>프로필</button><button onClick={()=>openSocial()}>친구 · 그룹 · 서버</button>{capabilities.notifications&&notificationPermission!=="granted"&&<button onClick={()=>{setShowMainMenu(false);void enableNotifications()}}>알림 켜기</button>}<span className="menu-section">보안</span><button onClick={()=>{setShowMainMenu(false);setShowDevices(true)}}>신뢰 장치</button>{!isAndroidApp&&<button onClick={()=>{setShowMainMenu(false);setShowArduino(true);if(desktop)void refreshArduinoPorts()}}>Arduino 보안</button>}{isAdmin&&<button onClick={()=>{setShowMainMenu(false);history.pushState({},"","/admin");setAdminMode(true)}}>관리자 패널</button>}<button className="menu-danger" onClick={()=>void performLogout()}>로그아웃</button>
         </div>}
       </header>
-      {wsState!=="online"&&<div className="connection-banner" role="status"><span>{wsState==="connecting"?"서버에 연결하는 중입니다…":"연결이 끊겼습니다. 작성 중인 내용은 안전하게 유지됩니다."}</span><button type="button" disabled={wsState==="connecting"} onClick={()=>{setWsState("connecting");setWsRetryNonce(value=>value+1)}}>{wsState==="connecting"?"연결 중":"지금 다시 연결"}</button></div>}
-      <form className="search-box" onSubmit={runSearch}><input ref={searchInputRef} aria-label="대화 또는 사용자 검색" placeholder="대화 검색 · Enter로 사용자 찾기" value={search} onChange={e=>{setSearch(e.target.value);setSearchAttempted(false);setSearchResults([])}}/>{search&&<button type="button" aria-label="검색어 지우기" onClick={()=>{setSearch("");setSearchResults([]);setSearchAttempted(false);searchInputRef.current?.focus()}}>×</button>}</form>
-      {searchResults.length>0&&<div className="search-results">{searchResults.map(u=><button key={u.user_id} onClick={()=>void startConversation(u)}><ProfileAvatar session={session} userId={u.user_id} label={u.nickname||u.username}/>{u.nickname||u.username} <small>@{u.username}</small></button>)}</div>}
-      {searchAttempted&&searchResults.length===0&&<p className="sidebar-hint">{search.trim().length<3?"사용자 이름을 3자 이상 입력하세요.":"일치하는 사용자를 찾지 못했습니다."}</p>}
-      <div className="conversation-filter" role="tablist" aria-label="대화 필터"><button type="button" role="tab" aria-selected={conversationView==="all"} className={conversationView==="all"?"selected":""} onClick={()=>setConversationView("all")}>전체</button><button type="button" role="tab" aria-selected={conversationView==="unread"} className={conversationView==="unread"?"selected":""} onClick={()=>setConversationView("unread")}>안 읽음</button><button type="button" role="tab" aria-selected={conversationView==="archived"} className={conversationView==="archived"?"selected":""} onClick={()=>setConversationView("archived")}>보관함</button></div>
-      <div className="conversation-list">{visibleConversations.length===0?<div className="sidebar-empty"><strong>{search?"일치하는 대화가 없습니다":conversationView==="archived"?"보관된 대화가 없습니다":conversationView==="unread"?"모든 메시지를 읽었습니다":"아직 대화가 없습니다"}</strong><span>{search?"Enter를 누르면 같은 아이디의 새 사용자를 찾습니다.":conversationView==="archived"?"대화를 보관하면 이곳에서 다시 찾을 수 있습니다.":conversationView==="unread"?"새 메시지가 오면 이곳에 표시됩니다.":"위 검색창에서 사용자 아이디를 찾아 대화를 시작하세요."}</span></div>:visibleConversations.map(c=>{const label=c.type==="direct"?(c.peer?.nickname||c.peer?.username||"대화"):(c.title||"그룹");const savedDraft=session?loadDraft(session.userId,c.conversation_id).replace(/\s+/g," ").trim():"";const detail=c.request_status==="pending"?(c.incoming_request?"새 대화 요청":"수락 대기 중"):peerTypingConversation===c.conversation_id?"입력 중…":savedDraft?`초안 · ${savedDraft.slice(0,34)}`:"장치별 암호화";const detailClass=c.request_status==="pending"?"request-label":peerTypingConversation===c.conversation_id?"typing-label":savedDraft?"draft-label":"";return <button key={c.conversation_id} className={selected?.conversation_id===c.conversation_id?"selected":""} onClick={()=>chooseConversation(c)}>{c.type==="direct"&&c.peer?<ProfileAvatar session={session} userId={c.peer.user_id} label={label}/>:<span className="avatar">{label[0]?.toUpperCase()||"?"}</span>}<span className="conversation-copy"><strong>{c.pinned&&<span className="pin-label">고정 · </span>}{c.type==="channel"?`# ${label}`:label}</strong><small>{c.type==="direct"?`@${c.peer?.username}`:c.type==="group"?`${Math.max(1,c.members?.length||0)}명 그룹방`:"서버 채널"}{c.muted?" · 알림 꺼짐":""}</small><small className={detailClass}>{detail}</small></span><span className="conversation-meta"><time>{formatConversationTime(c.last_message?.created_at||null)}</time>{c.unread_count>0&&<b className="unread-badge">{c.unread_count>99?"99+":c.unread_count}</b>}</span></button>})}</div>
-      <nav className="app-navigation" aria-label="주요 메뉴"><button className="active" onClick={()=>chooseConversation(null)}><ChatCircleDots size={22}/><span>대화</span></button><button onClick={()=>setShowSocial(true)}><UsersThree size={22}/><span>커뮤니티</span></button><button onClick={()=>setShowProfile(true)}><UserCircle size={22}/><span>프로필</span></button><button onClick={()=>setShowDevices(true)}><ShieldCheck size={22}/><span>보안</span></button></nav>
+      {!selected && statusNotice}
+      {!selected && contactKind && (contactKind !== "contact" || contactIntent?.openedWhileSignedIn) && <ContactLinkNotice kind={contactKind} handle={contactHandle} surface="inbox"
+        onDismiss={clearContactLink} onFind={() => showContactSearch(true)}/>}
+      {!selected && returnRoom && <button type="button" className="contact-return" onClick={() => {
+        changeSearch("");
+        setConversationView(returnRoom.archived ? "archived" : "all");
+        chooseConversation(returnRoom);
+      }}><ArrowLeft size={16}/>이전 대화로 돌아가기</button>}
+      {wsState !== "online" && renderRealtimeStatus()}
+      {workspaceId ? activeServer ? <ServerChannelList server={activeServer} channels={activeServer.channels}
+        selectedId={selected?.conversation_id ?? null} onSelect={chooseConversation}
+        onManage={() => openSocial("servers", workspaceId)} onAddChannel={() => openSocial("servers", workspaceId, "create-channel")}/>
+        : <div className="sidebar-empty" role="status">{inboxLoadState === "error" ? <><strong>채널 목록을 불러오지 못했습니다.</strong>
+          <button type="button" onClick={()=>void refreshConversations()}>목록 다시 불러오기</button></> : "채널을 불러오는 중…"}</div>
+        : <><form id="inbox-directory-search" className="search-box" onSubmit={runSearch}>
+        <MagnifyingGlass className="workspace-search-icon" size={16}/>
+        <input
+          ref={searchInputRef}
+          aria-label="대화 또는 사용자 검색"
+          aria-keyshortcuts={macKeyboard ? "Meta+K" : "Control+K"}
+          placeholder="대화 또는 사용자 검색"
+          enterKeyHint="search"
+          autoCapitalize="none"
+          autoCorrect="off"
+          value={search}
+          onChange={event => changeSearch(event.target.value)}
+          onKeyDown={event => {
+            if (event.key === "Escape" && search && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+              event.preventDefault();
+              event.stopPropagation();
+              changeSearch("");
+            }
+          }}
+        />
+        {search ? (
+          <div className="workspace-search-actions">
+            <button type="button" aria-label="검색어 지우기" onClick={() => {
+              changeSearch(""); searchInputRef.current?.focus();
+            }}><X size={14}/></button>
+            <button type="submit" aria-label="아이디로 사용자 찾기" title="아이디로 사용자 찾기" disabled={userSearchState === "loading"}>
+              <MagnifyingGlass size={15}/>
+            </button>
+          </div>
+        ) : <kbd className="workspace-search-shortcut" aria-hidden="true">{searchShortcut}</kbd>}
+      </form>
+      {searchResults.length > 0 && <div className="search-results" role="group" aria-label="사용자 검색 결과">
+        {searchResults.map(user => {
+          const room = conversations.find(item => item.type === "direct" && item.peer?.user_id === user.user_id);
+          return <button key={user.user_id} type="button" disabled={openingPeer !== null} onClick={() => {
+            if (room) {
+              changeSearch("");
+              setConversationView(room.archived ? "archived" : "all");
+              chooseConversation(room);
+            } else void startConversation(user);
+          }}>
+            <ProfileAvatar session={session} userId={user.user_id} label={user.nickname || user.username}/>
+            <span className="directory-person"><strong>{user.nickname || user.username}</strong><small>@{user.username}</small></span>
+            <span className="directory-action">{room ? "대화 열기" : openingPeer === user.user_id ? "요청 중…" : "대화 요청"}</span>
+          </button>;
+        })}
+      </div>}
+      {userSearchState !== "idle" && <div className="sidebar-search-status">
+        <span role="status">{userSearchState === "loading" ? "사용자를 찾는 중…"
+          : userSearchState === "invalid" ? "사용자 아이디는 영문, 숫자, 밑줄, 점, 하이픈으로 3~64자입니다."
+          : userSearchState === "limited" ? "검색 요청이 많습니다. 잠시 후 다시 시도하세요."
+          : userSearchState === "error" ? "사용자 검색을 완료하지 못했습니다."
+          : searchResults.length ? "사용자를 찾았습니다." : "이 아이디로 찾을 수 있는 사용자가 없습니다. 철자와 상대방의 아이디 검색 허용 설정을 확인하세요."}</span>
+        {(userSearchState === "error" || userSearchState === "limited") &&
+          <button type="submit" form="inbox-directory-search" onClick={() => searchInputRef.current?.focus()}>다시 검색</button>}
+      </div>}
+      <div className="conversation-filter" role="tablist" aria-label="대화 필터">
+        {inboxFilters.map(({id, label}, index) => <button type="button" role="tab" key={id} id={`inbox-tab-${id}`}
+          aria-controls="inbox-conversations" aria-selected={conversationView === id}
+          tabIndex={conversationView === id ? 0 : -1} className={conversationView === id ? "selected" : ""}
+          onClick={() => setConversationView(id)} onKeyDown={event => {
+            const last = inboxFilters.length - 1;
+            const positions: Record<string, number> = {
+              ArrowLeft: (index + last) % inboxFilters.length, ArrowRight: (index + 1) % inboxFilters.length,
+              Home: 0, End: last,
+            };
+            const next = positions[event.key];
+            if (next === undefined) return;
+            event.preventDefault();
+            const nextId = inboxFilters[next].id;
+            setConversationView(nextId);
+            document.getElementById(`inbox-tab-${nextId}`)?.focus();
+          }}>{label}</button>)}
+      </div>
+      {conversationView === "groups" && <div className="group-list-heading"><h2>그룹 대화</h2>
+        <button type="button" onClick={() => openSocial("groups")}>그룹 만들기</button></div>}
+      <div className="conversation-list" id="inbox-conversations" role="tabpanel" aria-labelledby={`inbox-tab-${conversationView}`}>{visibleConversations.length === 0
+        ? <div className="sidebar-empty">{emptyInboxContents(session.username)}</div>
+        : visibleConversations.map(room => {
+        const label = room.type === "direct" ? room.peer?.nickname || room.peer?.username || "대화" : room.title || (room.type === "channel" ? "채널" : "그룹");
+        const savedDraft = loadDraft(session.userId, room.conversation_id).replace(/\s+/g, " ").trim();
+        const pending = room.request_status === "pending";
+        const typing = peerTypingConversation === room.conversation_id;
+        const hasAttachmentDraft = draftFiles.get(room.conversation_id)?.secret === false;
+        const detail = pending ? (room.incoming_request ? "새 대화 요청" : "수락 대기 중")
+          : typing ? "입력 중…" : savedDraft ? `초안 · ${savedDraft.slice(0, 34)}` : hasAttachmentDraft ? "초안 · 첨부 파일" : "";
+        const active = selected?.conversation_id === room.conversation_id;
+        const timestamp = room.last_message?.created_at;
+        return <button key={room.conversation_id} className={active ? "selected" : ""} data-unread={room.unread_count > 0}
+          aria-current={active ? "true" : undefined} onClick={() => chooseConversation(room)}>
+          <RoomAvatar room={room} session={session} label={label}/>
+          <span className="conversation-copy">
+            <strong>{room.pinned && <span className="pin-label">고정 · </span>}{room.type === "channel" ? `# ${label}` : label}</strong>
+            <small>{roomDescription(room)}{room.muted && " · 알림 꺼짐"}</small>
+            {detail && <small className={pending ? "request-label" : typing ? "typing-label" : "draft-label"}>{detail}</small>}
+          </span>
+          <span className="conversation-meta">
+            {timestamp && <time dateTime={timestamp}>{formatConversationTime(timestamp)}</time>}
+            {room.unread_count > 0 && <b className="unread-badge" aria-label={`안 읽은 메시지 ${room.unread_count}개`}>{room.unread_count > 99 ? "99+" : room.unread_count}</b>}
+          </span>
+        </button>;
+      })}</div></>}
+      <WorkspaceRail servers={servers} activeServerId={workspaceId} unreadByServer={unreadByServer}
+        onHome={() => {
+          setWorkspaceId(null); newlyCreatedServer.current = null; setShowMainMenu(false);
+          chooseConversation(null);
+        }}
+        onSelectServer={id => { const server = servers.find(item => item.server_id === id); if (server) enterServer(id, server.channels); }}
+        onCreateServer={() => openSocial("servers")} onCommunity={() => openSocial()}
+        onProfile={() => setShowProfile(true)} onDevices={() => setShowDevices(true)}/>
     </aside>
-    <section className="chat-panel">{selected?<><header className="chat-header"><button type="button" className="mobile-back header-icon" aria-label="대화 목록으로" onClick={()=>chooseConversation(null)}><ArrowLeft size={23}/></button><div className="avatar large">{conversationTitle[0]?.toUpperCase()}</div><div className="chat-title"><strong>{selected.type==="channel"?`# ${conversationTitle}`:conversationTitle}</strong><span className={peerIsTyping?"typing-label":""}><i className={`presence-dot ${wsState}`}></i>{peerIsTyping?"입력 중…":selected.type==="direct"?`@${selected.peer?.username}`:`${selected.members?.length||0}명 · 장치별 E2EE`}</span></div><div className="chat-actions">{selected.type==="direct"&&selected.request_status==="accepted"&&<><button className="header-icon" type="button" title="음성 통화" aria-label="음성 통화" disabled={!capabilities.webRtc||wsState!=="online"||!allPeerDevicesVerified} onClick={()=>window.dispatchEvent(new CustomEvent("akfes:start-call",{detail:{conversation:selected,media:"audio"}}))}><Phone size={19}/></button><button className="header-icon" type="button" title="영상 통화" aria-label="영상 통화" disabled={!capabilities.webRtc||wsState!=="online"||!allPeerDevicesVerified} onClick={()=>window.dispatchEvent(new CustomEvent("akfes:start-call",{detail:{conversation:selected,media:"video"}}))}><VideoCamera size={20}/></button></>}<button className="header-icon" type="button" title="대화에서 검색" aria-label="대화에서 검색" onClick={()=>setShowMessageSearch(v=>!v)}><MagnifyingGlass size={20}/></button><button className="header-icon" type="button" title="대화 설정" aria-label="대화 설정" aria-expanded={showChatMenu} onClick={()=>setShowChatMenu(v=>!v)}><DotsThree size={22}/></button>{showChatMenu&&<div className="popover-menu chat-menu"><button type="button" onClick={()=>void changeConversationSetting({pinned:!selected.pinned})}>{selected.pinned?"고정 해제":"상단에 고정"}</button><button type="button" onClick={()=>void changeConversationSetting({muted:!selected.muted})}>{selected.muted?"알림 켜기":"알림 끄기"}</button><button type="button" onClick={()=>void changeConversationSetting({archived:!selected.archived})}>{selected.archived?"보관함에서 복원":"대화 보관"}</button></div>}</div></header>
+    <section className="chat-panel">{selected?<><header className="chat-header"><button type="button" className="mobile-back header-icon" aria-label="대화 목록으로" onClick={()=>chooseConversation(null)}><ArrowLeft size={23}/></button><ConversationHeading room={selected} session={session} title={conversationTitle} typing={peerIsTyping} onViewProfile={setPeerProfileId}/><div className="chat-actions">{selected.type==="direct"&&selected.request_status==="accepted"&&<><button className="header-icon" type="button" title="음성 통화" aria-label="음성 통화" disabled={!capabilities.webRtc||wsState!=="online"||!allPeerDevicesVerified} onClick={()=>window.dispatchEvent(new CustomEvent("akfes:start-call",{detail:{conversation:selected,media:"audio"}}))}><Phone size={19}/></button><button className="header-icon" type="button" title="영상 통화" aria-label="영상 통화" disabled={!capabilities.webRtc||wsState!=="online"||!allPeerDevicesVerified} onClick={()=>window.dispatchEvent(new CustomEvent("akfes:start-call",{detail:{conversation:selected,media:"video"}}))}><VideoCamera size={20}/></button></>}<button className="header-icon" type="button" title={`대화에서 검색 (${messageSearchShortcut})`} ref={messageSearchTrigger} aria-label="대화에서 검색" aria-keyshortcuts={macKeyboard ? "Meta+F" : "Control+F"} aria-expanded={showMessageSearch} onClick={()=>showMessageSearch ? closeMessageSearch() : setShowMessageSearch(true)}><MagnifyingGlass size={20}/></button><button className="header-icon" type="button" title="대화 설정" aria-label="대화 설정" aria-expanded={showChatMenu} onClick={()=>setShowChatMenu(v=>!v)}><DotsThree size={22}/></button>{showChatMenu&&<div className="popover-menu chat-menu"><button type="button" onClick={()=>void changeConversationSetting({pinned:!selected.pinned})}>{selected.pinned?"고정 해제":"상단에 고정"}</button><button type="button" onClick={()=>void changeConversationSetting({muted:!selected.muted})}>{selected.muted?"알림 켜기":"알림 끄기"}</button><button type="button" onClick={()=>void changeConversationSetting({archived:!selected.archived})}>{selected.archived?"보관함에서 복원":"대화 보관"}</button></div>}</div></header>
+      {contactKind && <ContactLinkNotice kind={contactKind} handle={contactHandle} surface="chat"
+        onDismiss={clearContactLink} onFind={() => showContactSearch(true)}/>}
+      {statusNotice}
+      {isAndroidApp && wsState !== "online" && renderRealtimeStatus(true)}
       {selected.request_status==="pending"&&<div className="conversation-request-banner"><span>{selected.incoming_request?"이 사용자가 대화를 요청했습니다.":"상대방의 수락을 기다리는 중입니다."}</span>{selected.incoming_request&&<div><button className="primary" onClick={()=>void respondToConversation(true)} disabled={busy}>수락</button><button onClick={()=>void respondToConversation(false)} disabled={busy}>거절</button></div>}</div>}
-      <button className={`security-summary ${allPeerDevicesVerified?"verified":"attention"}`} type="button" onClick={()=>setShowPeerSecurity(true)} disabled={!conversationAccepted||peerLoadState==="loading"}><ShieldCheck size={17}/><span>{!conversationAccepted?"대화 요청 처리 전":allPeerDevicesVerified?"안전번호 확인 완료 · 비밀 메시지 사용 가능":peerLoadState==="loading"&&peerKeysStable?"장치 키 확인 중 · 일반 채팅 가능":peerKeysStable?"일반 채팅 가능 · 비밀 메시지는 안전번호 확인 필요":peerLoadState==="loading"?"상대 장치 정보 불러오는 중…":peerLoadState==="error"?"상대 장치 정보를 불러오지 못함":"상대 장치 키 준비 대기"}</span><b>보안 정보</b></button>
-      {showMessageSearch&&<div className="message-search"><input autoFocus value={messageSearch} onChange={e=>setMessageSearch(e.target.value)} placeholder="이 대화에서 검색" aria-label="이 대화에서 검색"/>{messageSearch&&<span>{visibleMessages.length}개</span>}<button type="button" onClick={()=>{setShowMessageSearch(false);setMessageSearch("")}}>닫기</button></div>}
-      {showPeerSecurity&&<div className="modal-backdrop"><section className="device-modal" role="dialog" aria-modal="true" aria-label="상대 장치 신원 확인"><header><strong>상대 장치 신원 확인</strong><button onClick={()=>setShowPeerSecurity(false)}>닫기</button></header><p>Arduino 인증은 내 장치 승인입니다. 메시지를 보내려면 상대방과 별도 채널에서 안전번호를 비교하세요.</p>
-<section className={!allPeerDevicesVerified?"security-blocker":"peer-security"}><strong>{allPeerDevicesVerified?"상대 장치 신원 확인 완료":peerLoadState==="loading"?"상대 장치 정보 불러오는 중":peerLoadState==="error"?"상대 장치 정보를 불러오지 못함":"전송 전 상대 장치 확인 필요"}</strong>{peerLoadError&&<p className="warning">{peerLoadError}</p>}{peerLoadState==="ready"&&peerKeys.length===0&&<p className="notice">상대방이 승인된 장치에서 한 번 로그인해야 전송할 수 있습니다.</p>}{peerKeys.map(k=>{const t=peerTrust[k.device_id];return <div key={k.device_id} style={{marginTop:8}}><code>{k.device_id.slice(0,8)}</code> · <b>{t?.status==="verified"?"검증됨":t?.status==="changed"?"키 변경 감지":"검증 대기"}</b>{t?.safetyNumber&&<small style={{display:"block"}}>Safety Number: {t.safetyNumber}</small>}{t?.status!=="verified"&&<button className="primary" onClick={()=>void verifyPeerDevice(k)}>번호 비교하고 이 장치 검증</button>}</div>})}</section>
+      <button className={`security-summary ${allPeerDevicesVerified?"verified":"attention"}`} type="button" onClick={()=>setShowPeerSecurity(true)} disabled={!conversationAccepted||peerLoadState==="loading"}><ShieldCheck size={17}/><span>{!conversationAccepted?"대화 요청 처리 전":allPeerDevicesVerified?"안전번호 확인 완료 · 메시지 사용 가능":peerLoadState==="loading"&&peerKeysStable?"검증된 장치 키 재확인 중":peerLoadState==="loading"?"상대 장치 정보 불러오는 중…":peerLoadState==="error"?"상대 장치 정보를 불러오지 못함":"상대 장치 안전번호 확인 필요"}</span><b>보안 정보</b></button>
+      {showMessageSearch && <section className="message-search" role="search" aria-label="대화 내용 검색">
+        <input autoFocus ref={messageSearchField} value={messageSearch} onChange={event => setMessageSearch(event.target.value)}
+          placeholder="메시지 또는 파일 이름 검색" aria-label="이 대화에서 검색"/>
+        <button type="button" onClick={closeMessageSearch}>닫기</button>
+        <div className="message-search-status">
+          <small role="status" aria-atomic="true">{messageQuery && `결과 ${visibleMessages.length}개 · `}불러온 메시지 {roomMessages.length}개</small>
+          {messagesHasMore && <button className="search-earlier" type="button" onClick={() => void loadOlderMessages()}
+            disabled={loadingOlderMessages || peerLoadState !== "ready"}>{loadingOlderMessages ? "불러오는 중…" : "이전 메시지 더 찾기"}</button>}
+        </div>
+      </section>}
+      {peerProfileId && <PeerProfileDialog key={session.userId + ":" + session.deviceId + ":" + peerProfileId} session={session} userId={peerProfileId} onClose={()=>setPeerProfileId(null)}/>}
+      {showPeerSecurity&&<div className="modal-backdrop"><section className={`device-modal protection-mode-${securityViewMode}`} role="dialog" aria-modal="true" aria-label="상대 장치 신원 확인"><header><strong>대화 보호 정보</strong><button onClick={()=>setShowPeerSecurity(false)}>닫기</button></header><div className="protection-view-tabs" role="group" aria-label="보호 정보 표시 방식"><button aria-pressed={securityViewMode==="general"} onClick={()=>chooseSecurityView("general")}>일반 보기</button><button aria-pressed={securityViewMode==="security"} onClick={()=>chooseSecurityView("security")}>보안 보기</button></div><p>메시지·파일·통화는 안전번호를 확인한 장치와 주고받습니다. 표시 방식에 관계없이 같은 보호가 적용됩니다.</p>{securityViewMode==="general"&&<p className="protection-summary">확인된 상대 장치 {peerKeys.filter(k=>peerTrust[k.device_id]?.status==="verified").length}/{peerKeys.length}대 · 키 변경 경고 {peerKeys.filter(k=>peerTrust[k.device_id]?.status==="changed").length}대</p>}
+<section className={!allPeerDevicesVerified?"security-blocker":"peer-security"}><strong>{allPeerDevicesVerified?"상대 장치 신원 확인 완료":peerLoadState==="loading"?"상대 장치 정보 불러오는 중":peerLoadState==="error"?"상대 장치 정보를 불러오지 못함":"전송 전 상대 장치 확인 필요"}</strong>{peerLoadError&&<p className="warning">{peerLoadError}</p>}{peerLoadState==="ready"&&peerKeys.length===0&&<p className="notice">상대방이 승인된 장치에서 한 번 로그인해야 전송할 수 있습니다.</p>}{peerKeys.map(k=>{const t=peerTrust[k.device_id];const member=remoteUsers.find(user=>user.user_id===peerKeyOwners[k.device_id]);return <div key={k.device_id} role="group" aria-label={`@${member?.username??"?"} 장치 ${k.device_id}`} className="member-device"><strong>{member?.nickname||member?.username||"참여자"}</strong> <small>@{member?.username}</small> <code>{k.device_id.slice(0,8)}</code> · <b>{t?.status==="verified"?"검증됨":t?.status==="changed"?"키 변경 감지":"검증 대기"}</b>{t?.safetyNumber&&<small style={{display:"block"}}>Safety Number: {t.safetyNumber}</small>}{t?.status!=="verified"&&<button className="primary" onClick={()=>void verifyPeerDevice(k)}>번호 비교하고 이 장치 검증</button>}</div>})}</section>
+      <section className="peer-security"><strong>내 다른 장치 기록 동기화</strong><p>이 장치와 다른 내 장치에 표시된 안전번호를 비교한 뒤 확인하세요. 확인한 장치에만 일반 메시지와 파일 기록을 전송합니다.</p>{ownKeys.filter(k=>k.device_id!==session.deviceId).map(k=>{const t=peerTrust[k.device_id];return <div key={k.device_id}><code>{k.device_id.slice(0,8)}</code> · <b>{t?.status==="verified"?"동기화 허용":t?.status==="changed"?"키 변경 감지":"확인 필요"}</b>{t?.status!=="verified"&&<button onClick={()=>void verifyPeerDevice(k)}>내 장치 안전번호 확인</button>}</div>})}</section>
       <button onClick={()=>setSyncVersion(v=>v+1)}>장치 목록 새로고침</button></section></div>}
-      <div className="messages" ref={messageListRef} onScroll={updateMessageScrollState} aria-busy={peerLoadState==="loading"}>{messagesHasMore&&<button type="button" className="load-older" onClick={()=>void loadOlderMessages()} disabled={loadingOlderMessages}>{loadingOlderMessages?"이전 메시지 불러오는 중…":"이전 메시지 불러오기"}</button>}{peerLoadState==="loading"&&messages.length===0&&<div className="message-skeleton" role="status" aria-label="대화 내용을 불러오는 중"><i></i><i></i><i></i></div>}{peerLoadState==="ready"&&visibleMessages.length===0&&<div className="messages-empty"><strong>{messageSearch?"검색 결과가 없습니다":"아직 메시지가 없습니다"}</strong><span>{messageSearch?"다른 검색어를 입력해 보세요.":conversationAccepted?"첫 메시지를 보내 대화를 시작하세요.":"대화 요청이 수락되면 메시지를 보낼 수 있습니다."}</span></div>}{visibleMessages.map(m=>{const mine=m.sender_device_id===session.deviceId||ownKeys.some(k=>k.device_id===m.sender_device_id);const secretFile=m.message_type==="secret_file";const secretMessage=m.message_type==="secret_text"||secretFile;const showStatus=mine&&m.logical_message_id===lastOutgoingLogicalId;const read=showStatus&&selected.type==="direct"&&timestampCovers(selected.peer_last_read_at,m.created_at);const senderUserId=peerKeyOwners[m.sender_device_id];const sender=selected.members?.find(member=>member.user_id===senderUserId);const senderName=!mine&&selected.type!=="direct"?(sender?.nickname||sender?.username||"알 수 없는 참여자"):null;return <article key={m.message_id} className={`bubble ${mine?"mine":"theirs"} ${m.decryptError?"error":""} ${secretMessage?"secret-content":""}`}>{senderName&&<strong className="message-sender">{senderName}</strong>}{(m.message_type==="file"||secretFile)&&m.fileEnvelope?(secretFile?<button className="file-bubble" onClick={()=>void viewSecretFile(m)} disabled={busy}><b>비밀 파일 · {m.fileEnvelope.fileName}</b><small>{Math.ceil(m.fileEnvelope.size/1024)} KB · 메모리 열람만</small></button>:<button className="file-bubble" onClick={()=>void downloadFile(m)} disabled={busy}><b>파일 · {m.fileEnvelope.fileName}</b><small>{Math.ceil(m.fileEnvelope.size/1024)} KB · 암호문 무결성 검증</small></button>):<p>{m.plaintext}</p>}<footer className="message-meta"><time>{formatTime(m.created_at)}</time>{showStatus&&<span className={read?"read":"sent"}>{read?"읽음":"전송됨"}</span>}</footer></article>})}{peerIsTyping&&<div className="typing-indicator" aria-label={`${conversationTitle}에서 입력 중`}><i></i><i></i><i></i></div>}</div>
-      {showJumpToLatest&&<button type="button" className="jump-to-latest" onClick={()=>scrollToLatest()}>새 메시지로 이동</button>}
+      <div className={streamAuthors ? "messages community-stream" : "messages"} ref={messageListRef} onScroll={updateMessageScrollState} aria-busy={peerLoadState==="loading"}>{messagesHasMore&&!showMessageSearch&&<button type="button" className="load-older" onClick={()=>void loadOlderMessages()} disabled={loadingOlderMessages}>{loadingOlderMessages?"이전 메시지 불러오는 중…":"이전 메시지 불러오기"}</button>}{peerLoadState==="loading"&&messages.length===0&&<div className="message-skeleton" role="status" aria-label="대화 내용을 불러오는 중"><i></i><i></i><i></i></div>}{peerLoadState==="ready"&&visibleMessages.length===0&&<div className="messages-empty"><strong>{messageQuery?"검색 결과가 없습니다":"아직 메시지가 없습니다"}</strong><span>{messageQuery?(messagesHasMore?"이전 메시지를 더 찾거나 검색어를 바꿔 보세요.":"다른 검색어를 입력해 보세요."):conversationAccepted?"첫 메시지를 보내 대화를 시작하세요.":"대화 요청이 수락되면 메시지를 보낼 수 있습니다."}</span></div>}{visibleMessages.map((m, index) => {
+        const previous = visibleMessages[index - 1];
+        const day = calendarDayLabel(m.created_at, previous?.created_at);
+        const time = formatTime(m.created_at);
+        const mine = m.sender_device_id === session.deviceId || ownKeys.some(k => k.device_id === m.sender_device_id);
+        const secretFile = m.message_type === "secret_file";
+        const secretMessage = m.message_type === "secret_text" || secretFile;
+        const showStatus = mine && m.logical_message_id === lastOutgoingLogicalId;
+        const read = showStatus && selected.type === "direct"
+          && receiptCoversMessage(selected.peer_last_read_at, selected.peer_last_read_logical_message_id, m.created_at, m.logical_message_id);
+        const author = streamAuthors?.get(m.sender_device_id);
+        const previousAuthor = previous && streamAuthors?.get(previous.sender_device_id);
+        const startsRun = streamAuthors && Boolean(messageQuery || !author || previousAuthor?.userId !== author.userId
+          || !withinAuthorRun(m.created_at, previous?.created_at));
+        const displayName = author?.label ?? "작성자 정보 없음";
+        const showHandle = author && displayName !== author.username;
+        const eligible = Boolean(replySources.get(rowKey(m)));
+        const source = m.replyTo ? replySources.get(messageKey(m.replyTo.senderDeviceId, m.replyTo.logicalMessageId)) : undefined;
+        return <Fragment key={m.message_id}>
+          {day && <div className="timeline-day" role="separator" aria-label={day}><time dateTime={m.created_at ?? undefined}>{day}</time></div>}
+          <article id={"message-" + m.message_id} tabIndex={-1}
+          aria-label={streamAuthors ? `${displayName}${showHandle ? ` (@${author.username})` : ""} 메시지` : undefined}
+          data-group-start={startsRun ?? undefined}
+          className={`bubble ${mine ? "mine" : "theirs"} ${streamAuthors ? "community-message" : ""} ${m.decryptError ? "error" : ""} ${secretMessage ? "secret-content" : ""}`}>
+          {startsRun && <>
+            <span aria-hidden="true" className="stream-author-mark" data-tone={author?.tone ?? "unknown"}>{author?.initial ?? "?"}</span>
+            <header className="stream-author"><strong className="message-sender"><bdi>{displayName}</bdi></strong>
+              {showHandle && <bdi className="stream-author-handle">@{author.username}</bdi>}
+              {mine && <span className="stream-self">나</span>}
+            </header>
+          </>}
+          {m.replyTo && eligible && (source ? <button type="button" className="reply-quote" aria-label="원문으로 이동" aria-describedby={"quote-" + m.message_id}
+            onClick={() => jumpToOriginal(source)}>
+            <ReplySummary id={"quote-" + m.message_id} author={replyAuthor(source)} message={source}/>
+          </button> : source === undefined && messagesHasMore ? <button type="button" className="reply-quote unavailable"
+            disabled={loadingOlderMessages || peerLoadState !== "ready"} onClick={() => void loadOlderMessages()}>
+            답장 원문 · 이전 메시지 불러오기
+          </button> : <span className="reply-quote unavailable">이 기기에서 확인할 수 없는 원문</span>)}
+          {(m.message_type === "file" || secretFile) && m.fileEnvelope ? <button className="file-bubble"
+            onClick={() => secretFile ? void viewSecretFile(m) : void downloadFile(m)} disabled={busy}>
+            <Paperclip size={20} className="file-glyph"/>
+            <b id={"content-" + m.message_id}>{secretFile ? "비밀 파일" : "파일"} · {m.fileEnvelope.fileName}</b>
+            <small>{Math.ceil(m.fileEnvelope.size / 1024)} KB · {secretFile ? "메모리 열람만" : "암호문 무결성 검증"}</small>
+          </button> : <p id={"content-" + m.message_id} dir={streamAuthors ? "auto" : undefined}>{m.plaintext}</p>}
+          <footer className="message-meta" data-incoming-id={!mine ? m.message_id : undefined}
+            data-readable={!mine && !m.decryptError && !m.secretLocked}>
+            {messageQuery && <button type="button" className="search-context-action" aria-describedby={"content-" + m.message_id}
+              onClick={() => jumpToOriginal(m)}>대화에서 보기</button>}
+            {eligible && !secretSend && <button type="button" className="reply-action" aria-label="답장" title="답장" aria-describedby={"content-" + m.message_id}
+              disabled={busy || Boolean(pendingDelivery)} onClick={() => {
+                changeDraftReply(rowKey(m));
+                composerInputRef.current?.focus();
+              }}><Reply size={15}/></button>}
+            <time dateTime={m.created_at ?? undefined}>{time}</time>
+            {showStatus && <span className={read ? "read" : "sent"}>{read && <Check size={13}/>} {read ? "읽음" : "전송됨"}</span>}
+          </footer>
+        </article></Fragment>;
+      })}{peerIsTyping&&<div className="typing-indicator" aria-label={`${conversationTitle}에서 입력 중`}><i></i><i></i><i></i></div>}</div>
+      {showJumpToLatest&&!showMessageSearch&&<button type="button" className="jump-to-latest" onClick={()=>scrollToLatest()}>새 메시지로 이동</button>}
       <div className="composer-area">
-      {(!conversationAccepted||!peerKeysStable||secretSend&&!allPeerDevicesVerified)&&<div className="send-blocker" role="status"><span>{!conversationAccepted?"대화 요청이 수락되면 메시지를 보낼 수 있습니다.":peerLoadState==="loading"?"상대 장치 정보를 불러오는 중입니다.":peerLoadState==="error"?"상대 장치 정보를 불러오지 못했습니다.":!peerKeysStable?"상대 장치 키가 준비되지 않았거나 변경되었습니다.":"비밀 메시지는 상대 장치 안전번호 확인이 필요합니다."}</span>{conversationAccepted&&<button type="button" onClick={()=>setShowPeerSecurity(true)} disabled={peerLoadState==="loading"}>확인하기</button>}</div>}
-      {selectedFile&&<div className="selected-file"><span>{selectedFile.name} · {Math.ceil(selectedFile.size/1024)} KB</span><button type="button" onClick={()=>setSelectedFile(null)} disabled={busy}>첨부 취소</button></div>}
-      <div className={`composer-options ${showComposerOptions?"open":""}`}><button type="button" className="composer-options-trigger" aria-expanded={showComposerOptions} onClick={()=>setShowComposerOptions(v=>!v)}><Sliders size={18}/><span>보안 옵션</span>{secretSend&&<b>비밀</b>}</button>{showComposerOptions&&<>{!capabilities.localStorage&&<p className="compatibility-inline">이 브라우저의 로컬 저장소를 사용할 수 없어 Arduino 비밀 기능만 비활성화했습니다.</p>}<div className="secret-toolbar"><label className="secret-toggle" title="Arduino PIN 승인 후에만 전송·열람할 비밀 메시지"><input type="checkbox" checked={secretSend} onChange={e=>setSecretSend(e.target.checked)} disabled={!capabilities.localStorage||busy||!conversationAccepted}/><span>비밀 메시지로 보내기</span></label><button className="secret-unlock" type="button" onClick={()=>void unlockSecret()} disabled={!capabilities.localStorage||busy||!conversationAccepted}>{secretGatePublic?"PIN으로 비밀 내용 열기":"비밀 채팅 준비"}</button></div></>}</div>
-      <form className="composer" onSubmit={submitMessage}><label className="file-button" aria-label="파일 첨부"><Paperclip size={21}/><span>파일</span><input type="file" hidden onChange={e=>setSelectedFile(e.target.files?.[0]??null)} disabled={busy||!conversationAccepted}/></label><div className="message-field"><textarea ref={composerInputRef} rows={1} maxLength={4000} aria-label="메시지" aria-describedby="composer-help" value={draft} onChange={e=>setDraft(e.target.value)} onKeyDown={e=>{if(e.key!=="Enter"||e.shiftKey||e.nativeEvent.isComposing)return;e.preventDefault();e.currentTarget.form?.requestSubmit()}} placeholder={conversationAccepted?(selectedFile?.name||"메시지를 입력하세요"):"대화 요청 수락을 기다리는 중"} disabled={busy||!conversationAccepted}/>{draft.length>3200&&<small className="draft-count">{draft.length}/4000</small>}</div><button className="primary send-button" aria-label={secretSend?"비밀 메시지 전송":"메시지 전송"} disabled={busy||!conversationAccepted||!peerKeysStable||(secretSend&&!allPeerDevicesVerified)||(!draft.trim()&&!selectedFile)}><PaperPlane size={20}/><span>{busy?sendState==="uploading"?"업로드 중":sendState==="sending"?"전송 중":"암호화 중":sendState==="failed"?"다시 전송":secretSend?"비밀 전송":"전송"}</span></button><small id="composer-help" className="composer-help">Enter 전송 · Shift+Enter 줄바꿈 · Ctrl+K 대화 검색 · Ctrl+F 메시지 검색</small></form>{sendState==="failed"&&<p className="send-recovery">전송하지 못했습니다. 내용과 선택한 파일은 그대로 유지됩니다.</p>}</div>
-    </>:<div className="empty-state"><div className="brand-mark">A</div><h2>대화를 선택하세요</h2><p>왼쪽 목록에서 대화를 열거나 새로운 사용자를 검색하세요.</p><button type="button" className="empty-action" onClick={()=>searchInputRef.current?.focus()}><MagnifyingGlass size={18}/>사용자 찾기</button><small>Ctrl+K로 언제든 대화를 검색할 수 있습니다.</small></div>}
+      {pendingDelivery && <section className="delivery-recovery" aria-label="전송 상태 확인">
+        <div>
+          <strong>{deliveryAction ? "전송 상태 확인 중…" : "전송 확인이 필요합니다"}</strong>
+          <p>{pendingDelivery.secret ? "서버가 비밀 메시지를 받았는지 확인할 수 있습니다."
+            : "서버에서 확인하거나, 같은 전송을 중복 없이 다시 시도할 수 있습니다."}</p>
+        </div>
+        <div className="delivery-actions">
+          <button type="button" onClick={() => void reconcileDelivery(false)} disabled={busy}>전송 상태 확인</button>
+          {!pendingDelivery.secret && <button type="button" onClick={() => void reconcileDelivery(true)} disabled={busy || !peerKeysStable}>같은 전송 재시도</button>}
+          <button type="button" onClick={() => setForgetDeliveryPrompt(pendingDelivery.id)} disabled={busy}>추적 종료</button>
+        </div>
+        {forgetDeliveryPrompt === pendingDelivery.id && <div className="delivery-confirm">
+          <p>서버에 이미 도착했을 수 있습니다. 추적을 종료하고 새로 보내면 중복될 수 있습니다.</p>
+          <button type="button" onClick={() => setForgetDeliveryPrompt(null)} disabled={busy}>취소</button>
+          <button type="button" onClick={() => void stopCheckingDelivery()} disabled={busy}>확인</button>
+        </div>}
+      </section>}
+      {(!conversationAccepted||!peerKeysStable||secretSend&&!allPeerDevicesVerified)&&<div className="send-blocker" role="status"><span>{!conversationAccepted?"대화 요청이 수락되면 메시지를 보낼 수 있습니다.":peerLoadState==="loading"?"상대 장치 정보를 불러오는 중입니다.":peerLoadState==="error"?"상대 장치 정보를 불러오지 못했습니다.":!peerKeysStable?"상대 장치 안전번호를 확인해야 메시지를 보낼 수 있습니다.":"비밀 메시지는 상대 장치 안전번호 확인이 필요합니다."}</span>{conversationAccepted&&<button type="button" onClick={()=>setShowPeerSecurity(true)} disabled={peerLoadState==="loading"}>확인하기</button>}</div>}
+      {draftReplyKey && !secretSend && <div className="composer-reply" role="group" aria-label="답장 대상">
+        <Reply size={16}/>
+        {draftReplySource ? <ReplySummary author={replyAuthor(draftReplySource)} message={draftReplySource}/>
+          : <span className="reply-summary"><strong>답장 대상</strong><small>{messagesHasMore
+            ? "이전 메시지를 불러와 원문을 확인하세요." : "현재 원문을 확인할 수 없습니다."}</small></span>}
+        <button type="button" aria-label="답장 취소" title="답장 취소" disabled={busy || Boolean(pendingDelivery)}
+          onClick={() => { changeDraftReply(null); composerInputRef.current?.focus(); }}><X size={16}/></button>
+      </div>}
+      {selectedFile && <div className="selected-file" role="group" aria-label="선택한 첨부 파일">
+        <Paperclip size={20}/>
+        <div className="attachment-details" id="attachment-details" aria-live="polite">
+          <span className="attachment-name" title={selectedFile.name}>{selectedFile.name || "이름 없는 파일"}</span>
+          <small>{attachmentSize(selectedFile.size)}</small>
+          {attachmentTooLarge ? <p className="attachment-limit" role="alert">25 MiB 이하의 파일을 선택해 주세요.</p>
+            : draft.trim() && <p>파일을 먼저 보내고 작성한 글은 입력창에 남깁니다.</p>}
+        </div>
+        <button type="button" onClick={() => { changeSelectedFile(null); composerInputRef.current?.focus(); }}
+          disabled={attachmentLocked}>첨부 취소</button>
+      </div>}
+      {!isAndroidApp && showComposerOptions && <div className="composer-options" id="composer-options-panel">
+        {!capabilities.localStorage && <p className="compatibility-inline">이 브라우저의 로컬 저장소를 사용할 수 없어 Arduino 비밀 기능만 비활성화했습니다.</p>}
+        <div className="secret-toolbar">
+          <label className="secret-toggle" title="Arduino PIN 승인 후에만 전송·열람할 비밀 메시지"><input type="checkbox" checked={secretSend}
+            onChange={e => changeSecretSend(e.target.checked)} disabled={!capabilities.localStorage || attachmentLocked}/><span>비밀 메시지로 보내기</span></label>
+          <button className="secret-unlock" type="button" onClick={() => void unlockSecret()} disabled={!capabilities.localStorage || busy || !conversationAccepted}>{secretGatePublic ? "PIN으로 비밀 내용 열기" : "비밀 채팅 준비"}</button>
+        </div>
+      </div>}
+      <form className="composer" onSubmit={submitMessage}>
+        <div className="compose-tools">
+          {!isAndroidApp && <button type="button" className="composer-options-trigger" aria-label="보안 옵션" title="보안 옵션" aria-expanded={showComposerOptions}
+            aria-controls={showComposerOptions ? "composer-options-panel" : undefined} data-secret={secretSend} onClick={() => setShowComposerOptions(v => !v)}>
+            <Sliders size={19}/>{secretSend && <b>비밀</b>}
+          </button>}
+          <label className="file-button" title="파일 첨부"><Paperclip size={21}/><span>파일</span><input key={selected.conversation_id} type="file" aria-label="파일 첨부"
+            disabled={attachmentLocked} onChange={event => {
+              const file = event.currentTarget.files?.[0];
+              event.currentTarget.value = "";
+              if (file) changeSelectedFile(file);
+            }}/></label>
+        </div>
+        <div className="message-field">
+          <textarea ref={composerInputRef} rows={1} maxLength={4000} aria-label="메시지"
+            aria-describedby={selectedFile ? "composer-help attachment-details" : "composer-help"}
+            value={draft} onChange={e => changeDraft(e.target.value)}
+            onPaste={event => {
+              const files = event.clipboardData.files;
+              if (!files.length) return;
+              event.preventDefault();
+              if (attachmentLocked) return;
+              if (files.length === 1) changeSelectedFile(files[0]);
+              else setNotice("파일은 한 번에 하나씩 붙여넣어 주세요.");
+            }}
+            onKeyDown={e=>{if(e.key!=="Enter"||e.shiftKey||e.nativeEvent.isComposing)return;e.preventDefault();e.currentTarget.form?.requestSubmit()}}
+            placeholder={!conversationAccepted ? "대화 요청 수락을 기다리는 중" : selectedFile ? "파일 다음에 보낼 메시지" : "메시지를 입력하세요"}
+            disabled={busy || !conversationAccepted}/>
+          {draft.length>3200&&<small className="draft-count">{draft.length}/4000</small>}
+        </div>
+        <button className="primary send-button" aria-label={secretSend?"비밀 메시지 전송":"메시지 전송"}
+          aria-describedby={selectedFile ? "attachment-details" : undefined}
+          disabled={attachmentLocked||attachmentTooLarge||Boolean(draftReplyKey && !draftReplySource)||!peerKeysStable||(secretSend&&!allPeerDevicesVerified)||(!draft.trim()&&!selectedFile)}>
+          <PaperPlane size={20}/><span>{busy?sendState==="uploading"?"업로드 중":sendState==="sending"?"전송 중":"암호화 중":sendState==="failed"?"다시 전송":secretSend?"비밀 전송":"전송"}</span>
+        </button>
+        <small id="composer-help" className="composer-help">Enter 전송 · Shift+Enter 줄바꿈</small>
+      </form>{sendState==="failed"&&<p className="send-recovery">전송하지 못했습니다. 내용과 선택한 파일은 그대로 유지됩니다.</p>}</div>
+    </>:<div className="empty-state">
+      <div className="workspace-brand-field" aria-hidden="true"><BrandMark/></div>
+      {workspaceId ? <h2>대화할 채널을 선택하세요</h2> : <>
+      <h2>{inboxLoadState === "ready" && conversations.length === 0 ? "첫 대화를 시작하세요" : "대화를 선택하세요"}</h2>
+      <p>{inboxLoadState === "ready" && conversations.length === 0 ? "친구의 아이디를 검색하고 대화를 요청하세요. 상대방이 수락하면 메시지를 보낼 수 있습니다." : "왼쪽 목록에서 대화를 열거나 새로운 사용자를 검색하세요."}</p>
+      <button type="button" className="empty-action" onClick={() => searchInputRef.current?.focus()}>
+        <MagnifyingGlass size={18}/>사용자 찾기<kbd aria-hidden="true">{searchShortcut}</kbd>
+      </button></>}
+    </div>}
+    </section>
       {showArduino&&<div className="modal-backdrop"><section className="device-modal" role="dialog" aria-modal="true" aria-label={desktop?"Arduino 설정":"Arduino 연결"}>
         <header><strong>{desktop?"Arduino 설정":"Arduino 연결"}</strong><button disabled={arduinoBusy} onClick={()=>setShowArduino(false)}>닫기</button></header>
         {desktop?<div className="arduino-panel">
@@ -437,10 +1964,28 @@ function App(){
           <small>{arduinoStatus}</small>
         </div>}
       </section></div>}
-      {showDevices&&<div className="modal-backdrop" onClick={()=>setShowDevices(false)}><section className="device-modal" onClick={e=>e.stopPropagation()}><header><div><strong>신뢰 장치 관리</strong><span>승인 대기 장치의 파란 버튼을 누르면 연결된 Arduino를 자동으로 확인합니다.</span></div><button onClick={()=>setShowDevices(false)}>닫기</button></header>{!desktop&&<p className="notice">장치 승인·폐기는 Arduino가 연결된 Windows 앱에서만 가능합니다.</p>}<div className="device-list">{devices.map(d=><article key={d.device_id} className={`device-card device-${d.status}`}><div><strong>{d.device_name}{d.is_current?" · 현재 장치":""}</strong><span className={`device-status status-${d.status}`}>{deviceStatusLabel(d.status)}</span><small>장치 ID {d.device_id}</small><small>Identity {d.key_fingerprint}</small><small>승인 확인 코드 <strong>{d.approval_code??"확인 불가"}</strong></small>{d.key_changed_at&&<small className="warning">키 변경 감지 · 다시 승인하기 전까지 차단됨</small>}{d.status==="revoked"&&<small className="warning">폐기는 되돌릴 수 없습니다. 이 PC에서 새 장치로 다시 등록하세요.</small>}</div>{desktop&&<div className="device-actions">{d.status==="pending"&&!d.is_current&&<button className="primary approve-device" onClick={()=>void doDeviceAction("approve",d.device_id)} disabled={arduinoBusy}>이 장치 승인</button>}{!d.is_current&&d.status!=="revoked"&&<button onClick={()=>void doDeviceAction("revoke",d.device_id)} disabled={arduinoBusy}>폐기</button>}</div>}</article>)}</div>{desktop&&<button className="danger-button" onClick={()=>void revokeOthers()} disabled={arduinoBusy}>현재 장치 외 모두 폐기</button>}</section></div>}
+      {showDevices && <TrustedDevicePanel key={"trusted-devices:" + session.userId + ":" + session.deviceId} session={session}
+        onClose={() => setShowDevices(false)} onHardwareAction={desktop ? hardwareDeviceAction : undefined}/>}
       {verification&&<div className="modal-backdrop verification-backdrop"><section className="device-modal" role="dialog" aria-modal="true" aria-label="안전번호 확인"><header><strong>상대 안전번호 비교</strong><button disabled={verificationBusy} onClick={()=>setVerification(null)}>취소</button></header><p>상대방과 별도 채널에서 아래 번호를 비교하고, 상대방에게 확인한 번호를 입력하세요.</p><code className="safety-number">{verification.safetyNumber}</code><form onSubmit={confirmPeerVerification}><label>확인한 안전번호<input autoFocus value={verificationInput} onChange={e=>setVerificationInput(e.target.value)} required autoComplete="off"/></label><p role="alert">{verificationError}</p><button className="primary" disabled={verificationBusy||!verificationInput.trim()}>번호 확인 및 검증</button></form></section></div>}
-      {secretPreview&&<div className="modal-backdrop secret-content"><section className="device-modal secret-preview"><header><strong>비밀 첨부 · 보호된 메모리 열람</strong><button onClick={()=>setSecretPreview(old=>{if(old)URL.revokeObjectURL(old.url);return null})}>닫기</button></header>{secretPreview.mime.startsWith("image/")?<img src={secretPreview.url} alt={secretPreview.name} draggable={false} style={{maxWidth:"100%",maxHeight:"70vh"}}/>:<iframe title={secretPreview.name} src={secretPreview.url} sandbox="" style={{width:"100%",height:"60vh",border:0}}/>}<p className="notice">다운로드·복사·인쇄를 제공하지 않으며, 창을 전환하거나 열람 시간이 끝나면 즉시 잠급니다.</p></section></div>}{showProfile&&<ProfilePanel session={session} onClose={()=>setShowProfile(false)}/>} {showSocial&&<SocialPanel session={session} onClose={()=>setShowSocial(false)} onChanged={()=>void refreshConversations()}/>} {capabilities.webRtc&&<CallPanel session={session} conversations={conversations} socket={()=>wsRef.current} notify={setNotice}/>} {notice&&<div className="toast" role="status" aria-live="polite"><span>{notice}</span><button type="button" aria-label="알림 닫기" onClick={()=>setNotice("")}>×</button></div>}
-    </section>
+      {secretPreview&&<div className="modal-backdrop secret-content"><section className="device-modal secret-preview"><header><strong>비밀 첨부 · 보호된 메모리 열람</strong><button onClick={()=>setSecretPreview(old=>{if(old)URL.revokeObjectURL(old.url);return null})}>닫기</button></header>{secretPreview.mime.startsWith("image/")?<img src={secretPreview.url} alt={secretPreview.name} draggable={false} style={{maxWidth:"100%",maxHeight:"70vh"}}/>:<iframe title={secretPreview.name} src={secretPreview.url} sandbox="" style={{width:"100%",height:"60vh",border:0}}/>}<p className="notice">다운로드·복사·인쇄를 제공하지 않으며, 창을 전환하거나 열람 시간이 끝나면 즉시 잠급니다.</p></section></div>}{showProfile&&<ProfilePanel session={session} onClose={()=>setShowProfile(false)}/>} <SocialPanel key={session.userId+":"+session.deviceId} session={session} open={showSocial}
+        initialSection={socialEntry.section} initialServerId={socialEntry.serverId} initialAction={socialEntry.action}
+        onServerCreated={socialEntry.section === "servers" && !socialEntry.serverId ? server => {
+          if (activeSession.current?.token !== session.token) return;
+          chooseConversation(null);
+          newlyCreatedServer.current = server.server_id; setWorkspaceId(server.server_id); setShowSocial(false);
+          void refreshConversations();
+        } : undefined}
+        onViewProfile={setPeerProfileId} onWorking={value=>{socialBusy.current=value}} onClose={()=>setShowSocial(false)} onChanged={()=>void refreshConversations()} onCreated={group=>{
+        if(activeSession.current?.token!==session.token)return;
+        listRequest.current++;
+        setConversations(current=>[group,...current.filter(item=>item.conversation_id!==group.conversation_id)]);
+        changeSearch("");
+        setWorkspaceId(group.type === "channel" ? group.server_id : null);
+        setConversationView(group.archived ? "archived" : group.type === "group" && socialEntry.section === "groups" ? "groups" : "all");
+        chooseConversation(group);
+        setShowSocial(false);
+        void refreshConversations();
+      }}/> {capabilities.webRtc&&<CallPanel session={session} conversations={conversations} socket={()=>wsRef.current} notify={setNotice}/>}
   </main>;
 }
 export default App;

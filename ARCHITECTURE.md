@@ -21,7 +21,7 @@ The architecture therefore optimizes for four invariants:
 
 | Concern | Earlier structure | Target structure now enforced |
 | --- | --- | --- |
-| Web client | React client plus a separate `server-source/web-src` client and legacy generated files | `client-source/client` is the only UI source; `server-source/web` is generated output only |
+| Web client | React client plus a separate `server-source/web-src` client and legacy generated files | The release builds `client-source/client` and packages its static files under `web/` in the server archive. |
 | Release entry point | Full, server-only, and secret-chat wrappers could package different trees | `AKFES_RELEASE.ps1` is the single entry point; server-only mode still rebuilds the canonical web client |
 | Static deployment | New hashed assets were copied over old assets | Build and server install mirror the new output and delete superseded files |
 | Authentication | Dedicated auth profile with JWT private key and Arduino verifier | Unchanged; private signing and physical-auth secrets remain isolated |
@@ -70,6 +70,13 @@ The client unlocks its local crypto profile, proves possession of the device
 key, and sends credentials to the auth service. The auth service alone verifies
 passwords, issues JWTs, and validates Arduino actions. Other services receive
 only the JWT public key.
+
+On ordinary installations, a new device stays pending until an approved device
+on the same account submits the code displayed on the new device and the
+account password to the auth service. Approval binds the observed public keys
+and invalidates the pending session. The new device signs in again to use
+ordinary messaging. Installations configured for hardware enrollment continue
+to require Arduino approval.
 
 ### Message send and receive
 

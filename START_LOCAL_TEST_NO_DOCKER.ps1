@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [switch]$NativeApp
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,6 +58,12 @@ function Stop-SavedProcesses {
 foreach ($command in @('python', 'node', 'npm')) {
     if (-not (Get-Command $command -ErrorAction SilentlyContinue)) { throw "$command is required but was not found in PATH." }
 }
+if ($NativeApp) {
+    $nativeExe = Join-Path $root 'Windows-app/AKFES-Secure-Messenger.exe'
+    if (-not (Test-Path -LiteralPath $nativeExe -PathType Leaf)) {
+        & (Join-Path $root 'BUILD_WINDOWS_APP.ps1')
+    }
+}
 New-Item -ItemType Directory -Path $stateDirectory,$runtimeDirectory -Force | Out-Null
 
 if (-not (Test-Path -LiteralPath $secretFile -PathType Leaf)) {
@@ -68,7 +75,6 @@ if (-not (Test-Path -LiteralPath $secretFile -PathType Leaf)) {
         "ADMIN_MFA_ENCRYPTION_KEY=$(New-RandomHex 32)"
     )
     [IO.File]::WriteAllLines($secretFile,$secretLines,[Text.UTF8Encoding]::new($false))
-    [IO.File]::WriteAllText($inviteFile,$inviteCode,[Text.UTF8Encoding]::new($false))
 }
 $secrets = @{}
 foreach ($line in Get-Content -LiteralPath $secretFile) {
@@ -79,6 +85,16 @@ foreach ($required in @('INVITE_CODE','SECRET_KEY','ARDUINO_MASTER_SECRET','ADMI
     if (-not $secrets.ContainsKey($required) -or -not $secrets[$required]) { throw "Missing local secret: $required" }
 }
 $inviteCode = [string]$secrets.INVITE_CODE
+# Older Docker launches stored their only plaintext invite in this shared file.
+$dockerEnv = Join-Path $stateDirectory 'compose.env'
+$dockerInviteFile = Join-Path $stateDirectory 'windows-docker-invite.txt'
+if ((Test-Path -LiteralPath $dockerEnv -PathType Leaf) -and (Test-Path -LiteralPath $inviteFile -PathType Leaf) -and -not (Test-Path -LiteralPath $dockerInviteFile -PathType Leaf)) {
+    $previousInvite = [IO.File]::ReadAllText($inviteFile).Trim()
+    if ($previousInvite -and (Get-Content -LiteralPath $dockerEnv) -contains "AKFES_LOCAL_INVITE_SHA256=$(Get-Sha256Hex $previousInvite)") {
+        [IO.File]::WriteAllText($dockerInviteFile,$previousInvite,[Text.UTF8Encoding]::new($false))
+    }
+}
+[IO.File]::WriteAllText($inviteFile,$inviteCode,[Text.UTF8Encoding]::new($false))
 
 if (-not (Test-Path -LiteralPath $pythonExe -PathType Leaf)) {
     Write-Host 'Creating the short-path Python environment...'
@@ -129,13 +145,14 @@ $env:REQUIRE_FIRST_DEVICE_ARDUINO = 'false'
 $env:REQUIRE_DEVICE_POP = 'false'
 $env:JWT_ALGORITHM = 'HS256'
 $env:SECRET_KEY = [string]$secrets.SECRET_KEY
-$env:ADMIN_USERNAMES = '["alice-test"]'
+$env:ADMIN_USERNAMES = '[]'
+$env:ADMIN_USER_IDS = if ($env:AKFES_LOCAL_ADMIN_USER_IDS) { $env:AKFES_LOCAL_ADMIN_USER_IDS } else { '[]' }
 $env:ADMIN_MFA_ENCRYPTION_KEY = [string]$secrets.ADMIN_MFA_ENCRYPTION_KEY
 $env:ADMIN_WEBAUTHN_RP_ID = '127.0.0.1'
 $env:ADMIN_WEBAUTHN_ORIGIN = 'http://127.0.0.1:1420'
-$env:CORS_ORIGINS = '["http://127.0.0.1:1420","http://localhost:1420"]'
+$env:CORS_ORIGINS = '["http://127.0.0.1:1420","http://localhost:1420","http://tauri.localhost"]'
 $env:TRUSTED_HOSTS = '["127.0.0.1","localhost"]'
-$env:WS_ALLOWED_ORIGINS = '["http://127.0.0.1:1420","http://localhost:1420"]'
+$env:WS_ALLOWED_ORIGINS = $env:CORS_ORIGINS
 $env:FILES_DIR = $filesPath
 $env:FILE_MIN_FREE_BYTES = '104857600'
 
@@ -166,7 +183,9 @@ Write-Host 'AKFES no-Docker local test is ready.' -ForegroundColor Green
 Write-Host 'URL: http://127.0.0.1:1420/'
 Write-Host "Registration invite: $inviteCode" -ForegroundColor Cyan
 Write-Host "Logs: $stateDirectory"
-if (-not $NoBrowser) {
+if ($NativeApp) {
+    Start-Process -FilePath $nativeExe -WorkingDirectory (Split-Path -Parent $nativeExe)
+} elseif (-not $NoBrowser) {
     Start-Process 'http://127.0.0.1:1420/?test-client=alice'
     Start-Sleep -Milliseconds 400
     Start-Process 'http://127.0.0.1:1420/?test-client=bob'

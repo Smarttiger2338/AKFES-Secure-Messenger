@@ -19,10 +19,12 @@ if (-not $WebOnly) {
     if ($LASTEXITCODE -ne 0) { throw "offline Arduino toolchain preparation failed (exit $LASTEXITCODE)." }
 }
 
-if (-not (Test-Path -LiteralPath $ProductionEnv -PathType Leaf)) { throw 'client/.env.production is missing.' }
-$lines = Get-Content -LiteralPath $ProductionEnv
-if ($lines -notcontains $ExpectedApi -or $lines -notcontains $ExpectedWs) { throw 'Production client endpoint is not pinned to api.akfes.pe.kr.' }
-if ($lines -contains 'VITE_AKFES_LOCAL_TEST_BUILD=true') { throw 'Refusing to build a local-test client as production.' }
+# Optional local settings must agree with the production endpoints set below.
+if (Test-Path -LiteralPath $ProductionEnv -PathType Leaf) {
+    $lines = Get-Content -LiteralPath $ProductionEnv
+    if ($lines -notcontains $ExpectedApi -or $lines -notcontains $ExpectedWs) { throw 'Production client endpoint is not pinned to api.akfes.pe.kr.' }
+    if ($lines -contains 'VITE_AKFES_LOCAL_TEST_BUILD=true') { throw 'Refusing to build a local-test client as production.' }
+}
 
 if (-not $WebOnly -and -not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     $CargoFallback = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
@@ -33,6 +35,7 @@ $env:VITE_AKFES_API_BASE = 'https://api.akfes.pe.kr'
 $env:VITE_AKFES_AUTH_BASE = 'https://api.akfes.pe.kr'
 $env:VITE_AKFES_WS_BASE = 'wss://api.akfes.pe.kr'
 $env:VITE_AKFES_LOCAL_TEST_BUILD = 'false'
+$env:VITE_AKFES_WEB_SAME_ORIGIN = 'false'
 if (-not $WebOnly) {
     $env:CARGO_TARGET_DIR = $CargoTarget
     $env:CARGO_BUILD_JOBS = '1'
@@ -43,7 +46,7 @@ Push-Location $Client
 try {
     npm ci --prefer-offline --cache $NpmCache --no-audit --no-fund
     if ($LASTEXITCODE -ne 0) { throw "npm ci failed (exit $LASTEXITCODE)." }
-    npm run build
+    npm run build -- --manifest
     if ($LASTEXITCODE -ne 0) { throw "frontend build failed (exit $LASTEXITCODE)." }
     if (-not $WebOnly) {
         cargo test --manifest-path (Join-Path $Client 'src-tauri\Cargo.toml')
@@ -51,7 +54,7 @@ try {
         # The bundled Arduino AVR distribution contains historical file paths that
         # exceed the legacy NSIS path limit. Build the release executable directly
         # and let the purpose-built installer package the toolchain as one payload.
-        cargo build --release --manifest-path (Join-Path $Client 'src-tauri\Cargo.toml')
+        cargo build --locked --release --features tauri/custom-protocol --manifest-path (Join-Path $Client 'src-tauri\Cargo.toml')
         if ($LASTEXITCODE -ne 0) { throw "Windows client release build failed (exit $LASTEXITCODE)." }
     }
 } finally {
@@ -68,10 +71,13 @@ New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $Exe = Join-Path $CargoTarget 'release\akfes-messenger-client.exe'
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "Built executable not found: $Exe" }
 $Target = Join-Path $OutputDirectory 'AKFES-Secure-Messenger.exe'
+$usesGnu = (& rustc --print cfg) -contains 'target_env="gnu"'
+$runtimeFiles = @(& (Join-Path $PSScriptRoot 'Get-AkfesWindowsRuntime.ps1') -ApplicationExe $Exe -RequireLoader:$usesGnu)
 Copy-Item -LiteralPath $Exe -Destination $Target -Force
+foreach ($file in $runtimeFiles) { Copy-Item -LiteralPath $file.FullName -Destination $OutputDirectory -Force }
 $InstallerTarget = Join-Path $OutputDirectory 'AKFES-Secure-Messenger-Setup.exe'
 Write-Host 'Creating the Windows installer with the Arduino-safe packager...'
-& (Join-Path $PSScriptRoot 'build-windows-installer.ps1') -ApplicationExe $Exe -OutputDirectory $OutputDirectory | Out-Host
+& (Join-Path $PSScriptRoot 'build-windows-installer.ps1') -ApplicationExe $Exe -OutputDirectory $OutputDirectory -RuntimeFiles $runtimeFiles | Out-Host
 if (-not (Test-Path -LiteralPath $InstallerTarget -PathType Leaf)) { throw 'Windows installer was not produced.' }
 $Hash = (Get-FileHash -LiteralPath $Target -Algorithm SHA256).Hash
 $InstallerHash = (Get-FileHash -LiteralPath $InstallerTarget -Algorithm SHA256).Hash

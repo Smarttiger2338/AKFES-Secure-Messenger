@@ -1,0 +1,15 @@
+.trusted-device-dialog { margin: auto; border: 1px solid var(--workspace-line); }
+.trusted-device-dialog::backdrop { background: rgb(10 18 22 / 52%); }
+.trusted-device-dialog .trusted-device-toolbar,
+.trusted-approval-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.trusted-device-dialog [role="status"]:empty { display: none; }
+.trusted-device-dialog [role="alert"] { color: var(--workspace-text); border-inline-start: 3px solid #c88437; padding-inline-start: 10px; }
+.trusted-device-dialog .device-card { flex-wrap: wrap; }
+.trusted-device-info { min-width: 0; }
+.trusted-device-info small { color: var(--workspace-muted); }
+.trusted-approval-form { display: grid; gap: 12px; width: 100%; }
+.trusted-approval-form label { display: grid; gap: 5px; }
+.trusted-approval-form input { width: 100%; min-height: 44px; }
+.trusted-approval-actions { justify-content: flex-end; }
+.approval-code { display: block; font-size: 1.6rem; letter-spacing: .14em; user-select: all; }
+@media (max-width: 640px) { .trusted-device-dialog { width: 100%; margin: auto auto 0; } }

@@ -18,11 +18,14 @@ cat > "$ACL" <<ACL_EOF
 user default off
 user akfes_auth_sec on >${REDIS_SECURITY_AUTH_PASSWORD} \
   ~akfes:ratelimit:login:* ~akfes:ratelimit:register:* ~akfes:ratelimit:device-challenge:* ~akfes:ratelimit:arduino:* \
-  ~akfes:device-pop:* ~akfes:arduino:* -@all +ping +get +set +getdel +incr +incrby +expire
+  ~akfes:ratelimit:device-confirm:* ~akfes:device-pop:* ~akfes:arduino:* -@all +ping +get +set +getdel +incr +incrby +expire
 user akfes_api_sec on >${REDIS_SECURITY_API_PASSWORD} \
   ~akfes:ratelimit:prekey-claim:* ~akfes:ratelimit:prekey-target:* ~akfes:ratelimit:user-search:* \
-  ~akfes:ratelimit:file-upload:* ~akfes:ratelimit:file-download:* ~akfes:ratelimit:ws-message:* ~akfes:ratelimit:ws-connect:* \
-  -@all +ping +get +set +getdel +incr +incrby +expire
+  ~akfes:ratelimit:file-upload:* ~akfes:ratelimit:file-download:* ~akfes:ratelimit:push-register:* \
+  ~akfes:ratelimit:conversation-request:* ~akfes:ratelimit:conversation-target:* ~akfes:ratelimit:message-send:* \
+  ~akfes:ratelimit:contact-verify:* ~akfes:ratelimit:admin-mfa-setup:* ~akfes:ratelimit:admin-step-up:* \
+  ~akfes:ratelimit:admin-passkey-options:* ~akfes:contact:* ~akfes:admin:* \
+  -@all +ping +get +set +getdel +del +incr +incrby +expire +watch +unwatch +multi +exec
 user akfes_node2_sec on >${REDIS_SECURITY_NODE2_PASSWORD} \
   ~akfes:ratelimit:ws-message:* ~akfes:ratelimit:ws-connect:* -@all +ping +incr +incrby +expire
 ACL_EOF

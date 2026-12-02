@@ -5,7 +5,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', case_sensitive=True)
     APP_NAME: str = 'AKFES Secure Messenger'
     DEBUG: bool = True
-    ROUTE_PROFILE: str = 'all'  # all (local only) | auth | api | realtime
+    ROUTE_PROFILE: str = 'all'  # all (local only) | auth | api | realtime | home-friend
     CONTROL_PLANE_ENABLED: bool = True
 
     JWT_ALGORITHM: str = 'HS256'
@@ -19,6 +19,7 @@ class Settings(BaseSettings):
 
     DATABASE_URL: str = 'sqlite+aiosqlite:///./akfes.db'
     DB_TLS_ENABLED: bool = False
+    DB_LOG_SQL: bool = False
     DB_TLS_CA_FILE: str = ''
     DB_TLS_CERT_FILE: str = ''
     DB_TLS_KEY_FILE: str = ''
@@ -73,6 +74,7 @@ class Settings(BaseSettings):
     RATE_LIMIT_MESSAGE_SEND: int = 60
     RATE_LIMIT_WS_MESSAGES: int = 60
     RATE_LIMIT_WS_CONNECT: int = 30
+    RATE_LIMIT_PUSH_REGISTER: int = 12
     RATE_LIMIT_WINDOW_SECONDS: int = 60
     RATE_LIMIT_FAIL_CLOSED: bool = False
 
@@ -87,7 +89,11 @@ class Settings(BaseSettings):
 
     MAX_ACTIVE_DEVICES_PER_USER: int = 8
 
+    # Username-based developer setups are supported only in DEBUG mode.
     ADMIN_USERNAMES: List[str] = []
+    # Production administrators are always identified by immutable account ID.
+    ADMIN_USER_IDS: List[str] = []
+    FRIEND_LOCAL_ONLY_USER_IDS: List[str] | None = None
     ADMIN_MFA_ENCRYPTION_KEY: str = ''
     ADMIN_WEBAUTHN_RP_ID: str = 'localhost'
     ADMIN_WEBAUTHN_ORIGIN: str = 'http://localhost:1420'
@@ -102,6 +108,14 @@ class Settings(BaseSettings):
     SMS_WEBHOOK_URL: str = ''
     SMS_WEBHOOK_BEARER: str = ''
     CONTACT_VERIFICATION_TTL_SECONDS: int = 600
+
+    APNS_ENABLED: bool = False
+    APNS_TEAM_ID: str = ''
+    APNS_KEY_ID: str = ''
+    APNS_KEY_FILE: str = ''
+    APNS_TOPIC: str = 'io.github.smarttiger2338.akfes.messenger.ios'
+    APNS_TOKEN_ENCRYPTION_KEY: str = ''
+    APNS_TIMEOUT_SECONDS: float = 5.0
 
     WS_SESSION_REVALIDATE_SECONDS: int = 30
     WS_MAX_FRAME_BYTES: int = 16 * 1024

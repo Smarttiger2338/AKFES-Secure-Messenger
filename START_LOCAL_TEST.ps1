@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [switch]$NativeApp
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,6 +13,7 @@ $composeFile = Join-Path $root 'server-source\deploy\windows-local\compose.yaml'
 $stateDirectory = Join-Path $root '.local-test'
 $environmentFile = Join-Path $stateDirectory 'compose.env'
 $inviteFile = Join-Path $stateDirectory 'invite-code.txt'
+$dockerInviteFile = Join-Path $stateDirectory 'windows-docker-invite.txt'
 $infoFile = Join-Path $stateDirectory 'TEST-INFO.txt'
 
 function New-RandomHex([int]$ByteCount) {
@@ -74,6 +76,13 @@ foreach ($command in @('docker', 'node', 'npm')) {
 if (-not (Test-Path -LiteralPath $composeFile -PathType Leaf)) { throw "Missing compose file: $composeFile" }
 if (-not (Test-Path -LiteralPath $clientDirectory -PathType Container)) { throw "Missing client source: $clientDirectory" }
 
+if ($NativeApp) {
+    $nativeExe = Join-Path $root 'Windows-app/AKFES-Secure-Messenger.exe'
+    if (-not (Test-Path -LiteralPath $nativeExe -PathType Leaf)) {
+        & (Join-Path $root 'BUILD_WINDOWS_APP.ps1')
+    }
+}
+
 if (-not (Test-DockerEngine)) { Start-DockerDesktop }
 
 New-Item -ItemType Directory -Path $stateDirectory -Force | Out-Null
@@ -84,14 +93,35 @@ if (-not (Test-Path -LiteralPath $environmentFile -PathType Leaf)) {
         "AKFES_LOCAL_ARDUINO_SECRET=$(New-RandomHex 32)",
         "AKFES_LOCAL_INVITE_SHA256=$(Get-Sha256Hex $inviteCode)",
         "AKFES_LOCAL_APP_SECRET=$(New-RandomHex 32)",
-        'AKFES_LOCAL_ADMIN_USERNAMES=["alice-test"]',
+        'AKFES_LOCAL_ADMIN_USER_IDS=[]',
         "AKFES_LOCAL_ADMIN_MFA_SECRET=$(New-RandomHex 32)"
     )
+    [IO.File]::WriteAllText($dockerInviteFile, $inviteCode, [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllLines($environmentFile, $lines, [Text.UTF8Encoding]::new($false))
-    [IO.File]::WriteAllText($inviteFile, $inviteCode, [Text.UTF8Encoding]::new($false))
 }
-if (-not (Test-Path -LiteralPath $inviteFile -PathType Leaf)) { throw "Missing local invite file: $inviteFile" }
-$inviteCode = (Get-Content -Raw -LiteralPath $inviteFile).Trim()
+$hashSetting = @(Get-Content -LiteralPath $environmentFile | Where-Object { $_ -match '^AKFES_LOCAL_INVITE_SHA256=[a-fA-F0-9]{64}$' })
+if ($hashSetting.Count -ne 1) { throw 'Missing or invalid Docker registration hash in compose.env.' }
+$expectedHash = ($hashSetting[0] -split '=', 2)[1]
+# Older releases shared invite-code.txt with the standalone server. Only
+# migrate a candidate that this exact Docker configuration will accept.
+$inviteCode = $null
+foreach ($file in @($dockerInviteFile, $inviteFile, $infoFile)) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+    $candidate = [IO.File]::ReadAllText($file).Trim()
+    if ($file -eq $infoFile) {
+        if ($candidate -notmatch '(?m)^Registration invite: ([^\r\n]+)') { continue }
+        $candidate = $Matches[1].Trim()
+    }
+    if ($candidate -and (Get-Sha256Hex $candidate) -eq $expectedHash) {
+        $inviteCode = $candidate
+        break
+    }
+}
+if (-not $inviteCode) { throw "Restore the Docker invite code matching compose.env to $dockerInviteFile." }
+if ($file -ne $dockerInviteFile) {
+    [IO.File]::WriteAllText($dockerInviteFile, $inviteCode, [Text.UTF8Encoding]::new($false))
+}
+[IO.File]::WriteAllText($inviteFile, $inviteCode, [Text.UTF8Encoding]::new($false))
 
 Write-Host 'Building the local web client...'
 $env:VITE_AKFES_API_BASE = 'http://127.0.0.1:1420'
@@ -150,7 +180,9 @@ Write-Host 'URL: http://127.0.0.1:1420/'
 Write-Host "Registration invite: $inviteCode" -ForegroundColor Cyan
 Write-Host "Test information: $infoFile"
 
-if (-not $NoBrowser) {
+if ($NativeApp) {
+    Start-Process -FilePath $nativeExe -WorkingDirectory (Split-Path -Parent $nativeExe)
+} elseif (-not $NoBrowser) {
     Start-Process 'http://127.0.0.1:1420/?test-client=alice'
     Start-Sleep -Milliseconds 500
     Start-Process 'http://127.0.0.1:1420/?test-client=bob'

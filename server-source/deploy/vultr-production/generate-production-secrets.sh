@@ -29,6 +29,7 @@ REDIS_REALTIME_NODE2_PASSWORD_SHA256="$(sha256_hex "$REDIS_REALTIME_NODE2_PASSWO
 ARDUINO_MASTER_SECRET="$(openssl rand -hex 32)"
 ADMIN_MFA_ENCRYPTION_KEY="$(openssl rand -hex 32)"
 SECRET_KEY="$(openssl rand -hex 32)"
+APNS_TOKEN_ENCRYPTION_KEY="$(openssl rand -base64 32 | tr '+/' '-_')"
 REGISTRATION_INVITE_CODE="$(rand)"
 REGISTRATION_INVITE_SHA256="$(sha256_hex "$REGISTRATION_INVITE_CODE")"
 
@@ -57,7 +58,7 @@ make_cert security-redis-server security-redis-server 'DNS:security-redis' serve
 make_cert redis-server redis-server 'DNS:realtime-redis,DNS:redis' serverAuth
 make_cert node1-api akfes_api 'DNS:akfes-api' clientAuth
 make_cert node1-auth akfes_auth 'DNS:akfes-auth' clientAuth
-make_cert node2-api akfes_realtime_health 'DNS:akfes-realtime-health' clientAuth
+make_cert node2-api akfes_node2 'DNS:akfes-realtime-health' clientAuth
 
 for dir in node1-db node1-api node1-auth node1-security-redis node2; do cp "$OUT/pki/ca.crt" "$OUT/$dir/ca.crt"; done
 cp "$OUT/pki/postgres-server."{crt,key} "$OUT/node1-db/"
@@ -85,6 +86,7 @@ REDIS_REALTIME_NODE2_PASSWORD_SHA256=${REDIS_REALTIME_NODE2_PASSWORD_SHA256}
 ARDUINO_MASTER_SECRET=${ARDUINO_MASTER_SECRET}
 ADMIN_MFA_ENCRYPTION_KEY=${ADMIN_MFA_ENCRYPTION_KEY}
 SECRET_KEY=${SECRET_KEY}
+APNS_TOKEN_ENCRYPTION_KEY=${APNS_TOKEN_ENCRYPTION_KEY}
 REGISTRATION_INVITE_SHA256=${REGISTRATION_INVITE_SHA256}
 EOF
 chown root:akfesadmin "$ENV_FILE"

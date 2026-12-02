@@ -60,3 +60,4 @@ async def allow_file_download(k): return await allow('file-download',k,settings.
 async def allow_message_send(k): return await allow('message-send',k,settings.RATE_LIMIT_MESSAGE_SEND)
 async def allow_ws_message(k): return await allow('ws-message',k,settings.RATE_LIMIT_WS_MESSAGES)
 async def allow_ws_connect(k): return await allow('ws-connect',k,settings.RATE_LIMIT_WS_CONNECT)
+async def allow_push_register(k): return await allow('push-register',k,settings.RATE_LIMIT_PUSH_REGISTER)

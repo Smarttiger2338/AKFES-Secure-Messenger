@@ -1,0 +1,17 @@
+**
+!client-source/client/package.json
+!client-source/client/package-lock.json
+!client-source/client/index.html
+!client-source/client/tsconfig.json
+!client-source/client/vite.config.ts
+!client-source/client/public/**
+!client-source/client/src/**
+!server-source/server/app/**
+!server-source/server/requirements.lock
+!server-source/deploy/windows-local/prepare_local.py
+!server-source/deploy/windows-local/entrypoint.sh
+!server-source/deploy/windows-local/nginx.conf
+!server-source/deploy/macos-local/19-validate-friend.sh
+!server-source/deploy/macos-local/friend.nginx.template
+**/__pycache__/
+**/*.pyc
