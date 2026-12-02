@@ -20,6 +20,8 @@ Windows의 [Vultr 운영 빌드 스크립트](scripts/build-vultr-production-cli
 
 이미 설정한 Arduino로 인증하거나 일반 메시지를 주고받을 때는 펌웨어 원본이 필요하지 않습니다. 새 보드 등록과 키패드 재설정에는 소유자가 복호화한 원본을 사용합니다. [암호화본과 복원 안내](arduino/)에 따라 개인 설정 PC에서 원본을 준비하세요. Windows PowerShell에서 `$env:AKFES_ARDUINO_FIRMWARE_DIR`에 `AKFES_Device_Authenticator.ino`와 `akfes_sha256.h`가 함께 있는 폴더의 절대 경로를 지정하고, 같은 창에서 앱을 실행하세요. Windows 앱은 설정할 때만 이 두 파일을 읽습니다.
 
+Windows 앱은 임시 폴더에서 장치별 펌웨어를 빌드하고, 업로드한 보드가 예상한 장치 키로 응답하는지 확인합니다. 복구용 키는 앱의 암호화된 장치 저장소에 보관합니다. 앱을 강제로 종료해 임시 파일이 남으면 다음 실행에서 정리를 다시 시도합니다.
+
 첫 장치부터 Arduino 승인을 요구하도록 설정한 서버에서는 원래 등록 장치에서 최초 키패드를 설정합니다. Windows 앱은 장치별 키로 선택한 Arduino 펌웨어를 생성·업로드한 뒤 서버의 확인 요청에 응답합니다.
 
 ## 웹 장치

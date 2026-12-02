@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Stdio},
     sync::{Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -1494,7 +1494,10 @@ fn parse_arduino_pin_key_line(line: &[u8]) -> Option<Result<String, String>> {
             },
         );
     }
-    parse_arduino_response_line(line)
+    if text.starts_with("ERROR ") {
+        return parse_arduino_response_line(line);
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1511,7 +1514,6 @@ struct ArduinoPortInfo {
 struct ArduinoProvisionResult {
     port: String,
     board: String,
-    sketch_path: String,
     firmware_verified: bool,
 }
 
@@ -1860,20 +1862,86 @@ fn hidden_command(program: &Path) -> Command {
     command
 }
 
-fn command_error(stage: &str, output: &Output) -> String {
-    let text = if output.stderr.is_empty() {
-        &output.stdout
-    } else {
-        &output.stderr
-    };
-    let mut text = String::from_utf8_lossy(text)
-        .replace('\r', " ")
-        .replace('\n', " ");
-    text.retain(|character| !character.is_control());
-    if text.len() > 800 {
-        text.truncate(800);
+// A lock shared across app instances keeps crash cleanup out of active builds.
+struct ArduinoBuildWorkspace {
+    path: PathBuf,
+    _lease: fs::File,
+}
+
+impl ArduinoBuildWorkspace {
+    fn lock(root: &Path) -> std::io::Result<Self> {
+        fs::create_dir_all(root)?;
+        let lease = fs::OpenOptions::new()
+            .read(true).write(true).create(true).truncate(false)
+            .open(root.join("build.lock"))?;
+        lease.try_lock()?;
+        Ok(Self { path: root.join("current"), _lease: lease })
     }
-    format!("Arduino {stage} failed: {}", text.trim())
+
+    fn clear(&self) -> std::io::Result<()> {
+        match fs::remove_dir_all(&self.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    fn begin(root: &Path) -> std::io::Result<Self> {
+        let workspace = Self::lock(root)?;
+        workspace.clear()?;
+        fs::create_dir(&workspace.path)?;
+        Ok(workspace)
+    }
+}
+
+impl Drop for ArduinoBuildWorkspace {
+    fn drop(&mut self) {
+        let _ = self.clear();
+    }
+}
+
+#[cfg(windows)]
+fn clear_interrupted_arduino_build() {
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        let root = PathBuf::from(base).join("AKFES/arduino-build");
+        if root.is_dir() {
+            // Drop removes leftover files only when no provisioner holds the lock.
+            let _ = ArduinoBuildWorkspace::lock(&root);
+        }
+    }
+}
+
+fn verify_arduino_upload(secret: &str, nonce: &str, response: &str) -> Result<(), String> {
+    use hmac::{Hmac, Mac};
+    let mut key = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(secret, &mut key[..]).map_err(|_| "Invalid Arduino device key.")?;
+    let mut proof = [0u8; 32];
+    hex::decode_to_slice(response, &mut proof).map_err(|_| "Invalid Arduino verification response.")?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key[..]).map_err(|_| "Invalid Arduino device key.")?;
+    mac.update(nonce.as_bytes());
+    mac.verify_slice(&proof).map_err(|_| "The connected Arduino did not verify the uploaded device key.".into())
+}
+
+fn legacy_sketch_path(local_app_data: &Path, device_id: &str) -> PathBuf {
+    local_app_data.join("AKFES/arduino").join(device_id)
+        .join("AKFES_Device_Authenticator/AKFES_Device_Authenticator.ino")
+}
+
+fn legacy_sketch_secret(source: &str) -> Option<&str> {
+    source.lines().find_map(|line| {
+        line.trim().strip_prefix("#define AKFES_DEVICE_SECRET_HEX \"")?.strip_suffix('"')
+    })
+}
+
+fn remove_migrated_sketch(path: &Path, persisted_secret: &str) -> Result<(), String> {
+    let source = match fs::read_to_string(path) {
+        Ok(source) => Zeroizing::new(source),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("Could not inspect the previous private Arduino sketch.".into()),
+    };
+    if !legacy_sketch_secret(&source).is_some_and(|value| value.eq_ignore_ascii_case(persisted_secret)) {
+        return Err("The previous Arduino sketch has a different binding. Its file was preserved.".into());
+    }
+    fs::remove_file(path).map_err(|_| "Could not remove the migrated private Arduino sketch.".into())
 }
 
 fn provision_local_arduino_impl(
@@ -1881,9 +1949,10 @@ fn provision_local_arduino_impl(
     profile: &str,
     device_id: String,
     port: String,
-    mut device_secret: String,
+    device_secret: String,
     keypad_config: ArduinoKeypadConfig,
 ) -> Result<ArduinoProvisionResult, String> {
+    let device_secret = Zeroizing::new(device_secret);
     let firmware = ArduinoFirmware::configured()?;
     let device_id = device_id.trim().to_ascii_lowercase();
     let port = port.trim().to_string();
@@ -1909,92 +1978,66 @@ fn provision_local_arduino_impl(
     })?;
     validate_keypad_config(&keypad_config, fqbn)?;
 
-    device_secret = device_secret.trim().to_ascii_lowercase();
-    if device_secret.len() != 64 || !device_secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        device_secret.zeroize();
+    let secret = device_secret.trim();
+    if secret.len() != 64 || !secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("The server returned an invalid Arduino device key.".into());
     }
-
-    let local_app_data = std::env::var_os("LOCALAPPDATA")
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
         .ok_or_else(|| "LOCALAPPDATA is unavailable.".to_string())?;
-    let sketch_dir = PathBuf::from(local_app_data)
-        .join("AKFES/arduino")
-        .join(&device_id)
-        .join("AKFES_Device_Authenticator");
-    fs::create_dir_all(&sketch_dir)
-        .map_err(|e| format!("Could not create the Arduino sketch folder: {e}"))?;
-    let mut sketch = apply_keypad_config(
-        firmware.sketch.replace(ARDUINO_SECRET_PLACEHOLDER, &device_secret),
-        &keypad_config,
-    );
-    let sketch_write = fs::write(sketch_dir.join("AKFES_Device_Authenticator.ino"), &sketch);
-    sketch.zeroize();
-    if let Err(error) = sketch_write {
-        device_secret.zeroize();
-        return Err(format!("Could not write the provisioned Arduino sketch: {error}"));
+    let workspace = ArduinoBuildWorkspace::begin(&base.join("AKFES/arduino-build"))
+        .map_err(|_| "Arduino build workspace is busy or cannot be cleared.".to_string())?;
+    let (cli, config) = find_arduino_cli(app)?;
+    let sketch_dir = workspace.path.join("AKFES_Device_Authenticator");
+    let build_dir = workspace.path.join("build");
+    let temp_dir = workspace.path.join("temp");
+    for dir in [&sketch_dir, &build_dir, &temp_dir] {
+        fs::create_dir(dir).map_err(|e| format!("Could not create Arduino build folder: {e}"))?;
+    }
+    let template = apply_keypad_config(firmware.sketch, &keypad_config);
+    {
+        let sketch = Zeroizing::new(template.replace(ARDUINO_SECRET_PLACEHOLDER, secret));
+        fs::write(sketch_dir.join("AKFES_Device_Authenticator.ino"), sketch.as_bytes())
+            .map_err(|e| format!("Could not write the temporary Arduino sketch: {e}"))?;
     }
     fs::write(sketch_dir.join("akfes_sha256.h"), firmware.sha256_header)
-        .map_err(|e| format!("Could not write the Arduino SHA-256 header: {e}"))?;
+        .map_err(|e| format!("Could not write the Arduino header: {e}"))?;
 
-    let (cli, config) = find_arduino_cli(app)?;
-    let mut compile_command = hidden_command(&cli);
-    if let Some(path) = config.as_ref() {
-        compile_command.arg("--config-file").arg(path);
+    let mut command = hidden_command(&cli);
+    if let Some(path) = config {
+        command.arg("--config-file").arg(path);
     }
-    let compile = compile_command
-        .args(["compile", "--fqbn", fqbn])
-        .arg(&sketch_dir)
-        .output()
-        .map_err(|e| format!("Could not start Arduino compilation: {e}"))?;
-    if !compile.status.success() {
-        let _ = fs::remove_file(sketch_dir.join("AKFES_Device_Authenticator.ino"));
-        device_secret.zeroize();
-        return Err(command_error("compilation", &compile));
+    let status = command.args(["compile", "--upload", "--port", &port, "--fqbn", fqbn, "--build-path"])
+        .arg(&build_dir).arg(&sketch_dir)
+        .env("TEMP", &temp_dir).env("TMP", &temp_dir).env("TMPDIR", &temp_dir)
+        // Diagnostics can include lines from the personalized sketch.
+        .stdout(Stdio::null()).stderr(Stdio::null()).status()
+        .map_err(|e| format!("Could not start Arduino compilation and upload: {e}"))?;
+    if !status.success() {
+        return Err(format!("Arduino compilation or upload failed ({status}). Check the board, port and firmware folder."));
     }
-    let mut upload_command = hidden_command(&cli);
-    if let Some(path) = config.as_ref() {
-        upload_command.arg("--config-file").arg(path);
-    }
-    let upload = upload_command
-        .args(["upload", "--port", &port, "--fqbn", fqbn])
-        .arg(&sketch_dir)
-        .output()
-        .map_err(|e| format!("Could not start Arduino upload: {e}"))?;
-    if !upload.status.success() {
-        let _ = fs::remove_file(sketch_dir.join("AKFES_Device_Authenticator.ino"));
-        device_secret.zeroize();
-        return Err(command_error("upload", &upload));
-    }
-    // Arduino upload tools and USB serial drivers can leave one stale line or
-    // an extra reset transition immediately after flashing. Verify the actual
-    // sketch over the production protocol before reporting success to the UI.
-    let mut probe_nonce = [0u8; 32];
-    OsRng.fill_bytes(&mut probe_nonce);
+
+    // Verify the uploaded binding before saving its encrypted recovery record.
+    let mut probe = [0u8; 32];
+    OsRng.fill_bytes(&mut probe);
+    let nonce = hex::encode(probe);
     std::thread::sleep(Duration::from_millis(1000));
-    let probe_result = arduino_challenge(port.clone(), hex::encode(probe_nonce), false);
-    probe_nonce.zeroize();
-    if let Err(error) = probe_result {
-        let _ = fs::remove_file(sketch_dir.join("AKFES_Device_Authenticator.ino"));
-        device_secret.zeroize();
-        return Err(format!("Firmware uploaded but verification failed: {error}"));
-    }
-    let persisted = lock_identity().and_then(|_guard| {
+    let response = arduino_challenge(port.clone(), nonce.clone(), false)?;
+    verify_arduino_upload(secret, &nonce, &response)?;
+    {
+        let _guard = lock_identity()?;
         let mut identity = load_or_create_identity(app, profile)?;
-        identity.arduino_device_secrets.insert(device_id.clone(), device_secret.clone());
-        write_identity(app, profile, &identity)
-    });
-    if let Err(error) = persisted {
-        let _ = fs::remove_file(sketch_dir.join("AKFES_Device_Authenticator.ino"));
-        device_secret.zeroize();
-        return Err(error);
+        identity.arduino_device_secrets.insert(device_id.clone(), secret.to_owned());
+        let saved = write_identity(app, profile, &identity);
+        if let Some(value) = identity.arduino_device_secrets.get_mut(&device_id) {
+            value.zeroize();
+        }
+        saved?;
     }
-    device_secret.zeroize();
-    fs::remove_file(sketch_dir.join("AKFES_Device_Authenticator.ino"))
-        .map_err(|e| format!("Firmware was uploaded, but its temporary secret-bearing sketch could not be removed: {e}"))?;
+    remove_migrated_sketch(&legacy_sketch_path(&base, &device_id), secret)?;
+    workspace.clear().map_err(|_| "The uploaded firmware was verified, but temporary files could not be removed.")?;
     Ok(ArduinoProvisionResult {
         port,
         board: board.to_string(),
-        sketch_path: sketch_dir.to_string_lossy().into_owned(),
         firmware_verified: true,
     })
 }
@@ -2027,43 +2070,17 @@ fn upgrade_local_arduino_keypad(
         let _guard = lock_identity()?;
         load_or_create_identity(&app, &profile)?
     };
-    let mut device_secret = if let Some(secret) = identity.arduino_device_secrets.get(&canonical_device_id) {
+    let device_secret = if let Some(secret) = identity.arduino_device_secrets.get(&canonical_device_id) {
         secret.clone()
     } else {
-        // One-time migration for clients built before encrypted Arduino recovery
-        // records existed. The legacy source is deleted by the provisioner.
-        let local_app_data = std::env::var_os("LOCALAPPDATA")
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
             .ok_or_else(|| "LOCALAPPDATA is unavailable.".to_string())?;
-        let existing_sketch = PathBuf::from(local_app_data)
-            .join("AKFES/arduino")
-            .join(&canonical_device_id)
-            .join("AKFES_Device_Authenticator/AKFES_Device_Authenticator.ino");
-        let mut source = fs::read_to_string(&existing_sketch).map_err(|_| {
-            "This PC does not have the encrypted recovery record for this Arduino. Authenticate it from the original PC, then use PIN reset, or register this PC as a new device."
-                .to_string()
-        })?;
-        const PREFIX: &str = "#define AKFES_DEVICE_SECRET_HEX \"";
-        let secret = source
-            .split_once(PREFIX)
-            .and_then(|(_, remainder)| remainder.split_once('"').map(|(value, _)| value.to_string()))
-            .ok_or_else(|| "The previous Arduino device binding is invalid.".to_string())?;
-        source.zeroize();
-        secret
+        let source = Zeroizing::new(fs::read_to_string(legacy_sketch_path(&base, &canonical_device_id))
+            .map_err(|_| "This PC does not have the Arduino recovery record or previous sketch.".to_string())?);
+        legacy_sketch_secret(&source)
+            .ok_or("The previous Arduino device binding is invalid.")?.to_owned()
     };
-    if device_secret.len() != 64 || !device_secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        device_secret.zeroize();
-        return Err("The previous Arduino device binding is invalid.".into());
-    }
-    let result = provision_local_arduino_impl(
-        &app,
-        &profile,
-        canonical_device_id,
-        port,
-        device_secret.clone(),
-        keypad_config,
-    );
-    device_secret.zeroize();
-    result
+    provision_local_arduino_impl(&app, &profile, canonical_device_id, port, device_secret, keypad_config)
 }
 
 fn arduino_challenge_once(port: &str, nonce: &str, keypad: bool) -> Result<String, String> {
@@ -2266,6 +2283,15 @@ mod arduino_response_tests {
     }
 
     #[test]
+    fn enrollment_ignores_challenge_replies_and_propagates_keypad_errors() {
+        let reply = format!("RESPONSE {}\n", "4f".repeat(32));
+        assert!(parse_arduino_pin_key_line(reply.as_bytes()).is_none());
+        assert!(parse_arduino_pin_key_line(b"PIN_REQUIRED\n").is_none());
+        assert!(matches!(parse_arduino_pin_key_line(b"ERROR PIN_MISMATCH\n"), Some(Err(_))));
+        assert!(matches!(parse_arduino_pin_key_line(b"PINKEY invalid\n"), Some(Err(_))));
+    }
+
+    #[test]
     fn explains_an_unprovisioned_board() {
         let error = parse_arduino_response_line(b"ERROR NOT_PROVISIONED\n")
             .expect("error line")
@@ -2393,6 +2419,57 @@ mod arduino_response_tests {
     }
 
     #[test]
+    fn uploaded_firmware_must_prove_the_expected_key_and_nonce() {
+        let key = "23".repeat(32);
+        let nonce = "ab".repeat(32);
+        let proof = "fc07e67067396b91a556b127de1ff52347e6758867856b78d533235916407bea";
+        assert!(super::verify_arduino_upload(&key, &nonce, proof).is_ok());
+        assert!(super::verify_arduino_upload(&"24".repeat(32), &nonce, proof).is_err());
+        assert!(super::verify_arduino_upload(&key, &"ac".repeat(32), proof).is_err());
+        assert!(super::verify_arduino_upload(&key, &nonce, "invalid").is_err());
+    }
+
+    #[test]
+    fn temporary_workspace_clears_interrupted_and_failed_builds_and_locks_out_competitors() {
+        use std::{fs, io};
+        let root = std::env::temp_dir().join(format!("akfes-build-test-{}", rand::random::<u64>()));
+        let stale = root.join("current/build");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("interrupted.hex"), "fixture").unwrap();
+        let attempt = || -> io::Result<()> {
+            let work = super::ArduinoBuildWorkspace::begin(&root)?;
+            assert!(!stale.exists());
+            fs::write(work.path.join("personalized.ino"), "fixture")?;
+            assert!(super::ArduinoBuildWorkspace::begin(&root).is_err());
+            assert!(work.path.join("personalized.ino").is_file());
+            Err(io::Error::other("synthetic compile failure"))
+        };
+        assert!(attempt().is_err());
+        assert!(!root.join("current").exists());
+        let next = super::ArduinoBuildWorkspace::begin(&root).unwrap();
+        assert!(next.path.is_dir());
+        drop(next);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migrating_removes_only_the_matching_legacy_binding() {
+        use std::fs;
+        let folder = std::env::temp_dir().join(format!("akfes-legacy-test-{}", rand::random::<u64>()));
+        fs::create_dir(&folder).unwrap();
+        let sketch = folder.join("previous.ino");
+        let key = "45".repeat(32);
+        let source = format!("#define AKFES_DEVICE_SECRET_HEX \"{key}\"\n");
+        fs::write(&sketch, source).unwrap();
+        assert!(super::remove_migrated_sketch(&sketch, &"46".repeat(32)).is_err());
+        assert!(sketch.is_file());
+        super::remove_migrated_sketch(&sketch, &key).unwrap();
+        assert!(!sketch.exists());
+        super::remove_migrated_sketch(&sketch, &key).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
     fn provisioning_requires_an_explicit_unprovisioned_firmware_directory() {
         use super::{ArduinoFirmware, ARDUINO_SECRET_PLACEHOLDER};
         use std::{fs, path::Path};
@@ -2447,6 +2524,8 @@ async fn start_local_backend() -> Result<String, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    clear_interrupted_arduino_build();
     let builder = tauri::Builder::default();
     #[cfg(target_os = "android")]
     let builder = builder

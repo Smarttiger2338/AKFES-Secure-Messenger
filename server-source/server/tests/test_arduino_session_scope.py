@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import base64
 import secrets
 import uuid
 
@@ -18,6 +19,78 @@ from app.models.device import Device
 from app.models.security import ArduinoGrant
 from app.models.user import User
 from app.routers import arduino, auth
+
+
+def test_pin_verifier_rejects_wrong_device_and_modified_ciphertext():
+    board = str(uuid.uuid4())
+    key = secrets.token_bytes(32)
+    wrapped = arduino._wrap_pin_key(board, key)
+    assert len(wrapped) <= 64
+    assert arduino._unwrap_pin_key(board, wrapped) == key
+    with pytest.raises(ValueError):
+        arduino._unwrap_pin_key(str(uuid.uuid4()), wrapped)
+    raw = bytearray(base64.b64decode(wrapped.removeprefix('kw2:')))
+    raw[-1] ^= 1
+    for invalid in ('kw2:' + base64.b64encode(raw).decode(), wrapped[:-1], 'kw2:' + '!' * 56):
+        with pytest.raises(ValueError):
+            arduino._unwrap_pin_key(board, invalid)
+
+
+@pytest.mark.asyncio
+async def test_per_device_legacy_verifier_upgrades_only_after_valid_proof(device_session):
+    db, current, key, _ = device_session
+    _, board = current
+    mask = hmac.digest(settings.ARDUINO_MASTER_SECRET.encode(),
+                       ('akfes-pin-wrap-v1:' + board.device_id).encode(), 'sha256')
+    legacy = bytes(a ^ b for a, b in zip(mask, key, strict=True)).hex()
+    board.arduino_pin_key_wrapped = legacy
+    await db.commit()
+    action = 'arduino.connect'
+    for valid in (False, True):
+        challenge = await arduino.create_challenge(schemas.ArduinoChallengeRequest(action=action), current, db)
+        proof = hmac.digest(key, challenge.nonce.encode(), 'sha256').hex() if valid else '00' * 32
+        request = schemas.ArduinoVerifyRequest(challenge_id=challenge.challenge_id, action=action, response_hex=proof)
+        if valid:
+            assert (await arduino.verify_challenge(request, current, db)).verified
+        else:
+            with pytest.raises(HTTPException) as denied:
+                await arduino.verify_challenge(request, current, db)
+            assert denied.value.status_code == 403
+        await db.refresh(board)
+        assert board.arduino_pin_key_wrapped == (arduino._wrap_pin_key(board.device_id, key) if valid else legacy)
+
+
+@pytest.mark.asyncio
+async def test_approved_device_bootstrap_cannot_return_its_board_key(device_session):
+    db, current, _, _ = device_session
+    _, board = current
+    correct_pin = '123456'
+    verifier = arduino._wrap_pin_key(board.device_id, arduino._pin_key(board.device_id, correct_pin))
+    board.arduino_pin_key_wrapped = verifier
+    for pin in (None, '321654', correct_pin):
+        with pytest.raises(HTTPException) as rejected:
+            await arduino.bootstrap_provisioning(schemas.ArduinoBootstrapProvisioningRequest(pin=pin),
+                                                 Response(), current, db)
+        assert rejected.value.status_code == 409
+        assert board.arduino_pin_key_wrapped == verifier
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_requires_enrolled_pin_at_issue_and_verification(device_session):
+    db, current, _, _ = device_session
+    _, board = current
+    board.status = 'pending'
+    action = 'device.bootstrap'
+    request = schemas.ArduinoChallengeRequest(action=action)
+    challenge = await arduino.create_challenge(request, current, db)
+    board.arduino_pin_key_wrapped = None
+    with pytest.raises(HTTPException) as issue:
+        await arduino.create_challenge(request, current, db)
+    with pytest.raises(HTTPException) as verify:
+        await arduino.verify_challenge(schemas.ArduinoVerifyRequest(
+            challenge_id=challenge.challenge_id, action=action, response_hex='00' * 32), current, db)
+    assert issue.value.status_code == verify.value.status_code == 409
+    assert board.status == 'pending'
 
 
 @pytest_asyncio.fixture

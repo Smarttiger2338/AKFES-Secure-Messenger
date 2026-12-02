@@ -25,7 +25,8 @@ class Device(Base):
     pending_identity_public_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     pending_device_public_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     pending_device_key_signature: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # The PIN-derived key is wrapped with an auth-only master-secret mask.
+    # AES key wrap with a device-specific key derived by the auth service.
+    # Legacy 64-character records are upgraded after successful verification.
     # API nodes may read devices but cannot recover the challenge key.
     arduino_pin_key_wrapped: Mapped[str | None] = mapped_column(String(64), nullable=True)
     device_name: Mapped[str] = mapped_column(String(128), nullable=False)
