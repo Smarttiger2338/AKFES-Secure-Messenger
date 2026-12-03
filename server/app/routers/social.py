@@ -14,7 +14,7 @@ from app.models.conversation import Conversation, ConversationMember
 from app.models.social import CommunityServer, CommunityServerMember, Friendship
 from app.models.user import User
 from app.realtime import event_bus
-from app.services.conversation_policy import lock_community
+from app.services.conversation_policy import lock_community, require_conversation_access
 
 router = APIRouter()
 
@@ -224,21 +224,27 @@ async def _communities(db: AsyncSession, user_id: str, server_id: str | None = N
         if sid in servers:
             servers[sid].members.append(schemas.ConversationMemberPublic(
                 user_id=uid, username=username, nickname=nickname or username, role=role))
-    rooms = await db.scalars(select(Conversation).join(ConversationMember).where(
+    rooms = await db.execute(select(Conversation, ConversationMember).join(ConversationMember).where(
         Conversation.server_id.in_(mine), ConversationMember.user_id == user_id,
     ).order_by(Conversation.created_at, Conversation.id))
-    for room in rooms:
+    for room, viewer in rooms:
         if room.server_id in servers:
-            servers[room.server_id].channels.append(_channel_summary(room, server_name=servers[room.server_id].name))
+            server = servers[room.server_id]
+            server.channels.append(_channel_summary(room, server_name=server.name, viewer=viewer))
     for item in servers.values():
         item.member_count = len(item.members)
     return list(servers.values())
 
 
 def _channel_summary(room: Conversation, members: list[schemas.ConversationMemberPublic] | None = None, *,
-                     server_name: str) -> schemas.ConversationSummary:
-    return schemas.ConversationSummary(conversation_id=room.id, type='channel', title=room.title,
+                     server_name: str, viewer: ConversationMember | None = None) -> schemas.ConversationSummary:
+    summary = schemas.ConversationSummary(conversation_id=room.id, type='channel', title=room.title,
         server_id=room.server_id, server_name=server_name, request_status='accepted', members=members or [])
+    if viewer is not None:
+        summary.pinned = viewer.pinned
+        summary.muted = viewer.muted
+        summary.archived = viewer.archived
+    return summary
 
 
 async def _community_result(db: AsyncSession, user_id: str, server_id: str) -> schemas.CommunityInfo:
@@ -389,7 +395,8 @@ async def create_server_channel(server_id: str, body: schemas.CommunityChannelCr
                                              role=member.role) for member, user in members]
     server_name = await db.scalar(select(CommunityServer.name).where(CommunityServer.id == server_id))
     if previous is not None:
-        return _channel_summary(previous, public, server_name=server_name)
+        access = await require_conversation_access(db, previous.id, user_id, 'settings')
+        return _channel_summary(previous, public, server_name=server_name, viewer=access.membership)
     count = await db.scalar(select(func.count()).select_from(Conversation).where(Conversation.server_id == server_id))
     if count >= 100:
         raise HTTPException(409, 'Channel limit reached')

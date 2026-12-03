@@ -221,7 +221,10 @@ async def update_conversation_settings(conversation_id:str,body:schemas.Conversa
     if body.pinned is not None:member.pinned=body.pinned
     if body.muted is not None:member.muted=body.muted
     if body.archived is not None:member.archived=body.archived
+    changed = db.is_modified(member, include_collections=False)
     await db.commit()
+    if changed:
+        await event_bus.publish_to_user(user.id, {'type': 'conversation_settings_changed', 'conversation_id': conversation_id})
     counts=await unread_counts(db,device_timeline([conversation_id],device.device_id),user.id)
     return schemas.ConversationSettingsResponse(conversation_id=conversation_id,pinned=member.pinned,muted=member.muted,
         archived=member.archived,unread_count=counts.get(conversation_id,0),last_read_at=utc_iso(member.last_read_at))
