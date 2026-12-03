@@ -1,23 +1,18 @@
-# Contributing
+# AKFES 기여 안내
 
-Thank you for improving AKFES. Keep each pull request narrow and state whether
-it is presentation-only, behavior-preserving, or security-boundary-changing.
+포크의 작업 브랜치에서 한 주제씩 변경하고, PR에 사용자에게 달라지는 동작과 검사 결과를 적어 주세요.
 
-## Normal contribution path
+## 클라이언트
 
-1. Fork the repository and create a focused branch.
-2. Do not commit generated files, databases, secrets, toolchains, or binaries.
-3. Preserve the request/response and E2EE contracts.
-4. Add tests for behavioral changes and negative tests for authorization or
-   cryptographic changes.
-5. Run TypeScript, Python, and Compose validation before opening a PR.
+- 표시 이름·색상·모서리 반경은 선언형 테마에서, 배치·접근성은 화면 컴포넌트에서 수정합니다. 테마에는 검증 가능한 표시 값만 둡니다. [테마 설정](client-source/client/src/customization/theme.ts) · [디자인 원칙](docs/DESIGN_FOUNDATIONS.md)
+- 화면은 저장소의 API 어댑터를 사용합니다. 통신 주소·인증 정보·키 저장소·암호화·네이티브 권한을 변경하려면 보안 검토를 받습니다. [구조와 책임 범위](ARCHITECTURE.md)
 
-UI changes must use the declarative theme contract where possible. UI code may
-call only the checked-in API adapter; it must not introduce alternate transport,
-token storage, cryptography, telemetry, remote scripts, or arbitrary endpoints.
+## 서버와 프로토콜
 
-Maintainers may reject a change that works visually but weakens the invariants
-in `SECURITY.md`, expands server privileges, or creates protocol ambiguity.
+- 서버는 모든 클라이언트의 요청 스키마와 권한을 검사합니다. 같은 API 버전에는 호환되는 변경만 추가하고, 계약을 깨는 변경에는 새 버전을 부여합니다.
+- 웹과 네이티브 앱은 E2EE v4와 동일한 테스트 벡터를 사용하고 지원하지 않는 버전을 거절합니다. 프로토콜 변경에는 보안 검토, 양쪽 런타임의 검증 결과, 마이그레이션·호환 기간·롤백 계획이 필요합니다. [암호화 규약](client-source/PROTOCOL_E2EE_V4.md)
 
-Security vulnerabilities must follow the private process in `SECURITY.md`, not
-a public issue or proof-of-concept pull request.
+## 검증과 게시
+
+- 동작 변경에는 회귀 테스트를, 권한·암호화 변경에는 거절돼야 할 사례를 포함합니다. PR을 열기 전에 TypeScript 빌드, Python 테스트, Docker Compose 구성을 확인합니다.
+- 생성물·로컬 DB·비밀값은 커밋에서 제외합니다. 운영 자격증명과 서명 키는 보호된 배포 환경에서만 사용합니다. 보안 문제는 비공개로 제보해 주세요. [보안 정책](SECURITY.md)

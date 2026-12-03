@@ -194,7 +194,7 @@ Xcode에서 엽니다. iPhone 시뮬레이터와 `Debug` 설정으로 실행하�
 Arduino 2차 인증을 켠 기존 계정은 지원되는 기기에서 승인해 주세요. Mac의 계정·대화·파일은 기존
 `.local-test`에 보존됩니다.
 
-종료할 때는 `STOP_IPHONE_TEST.command`를 더블클릭합니다. iPhone 연결 실행 창에서
+종료할 때는 `STOP_AKFES.command`를 더블클릭합니다. iPhone 연결 실행 창에서
 `Ctrl+C`를 누르면 HTTPS 연결만 종료되며, Mac 웹/API 종료는 종료 파일로 완료합니다.
 
 | 증상 | 확인할 항목 |

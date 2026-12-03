@@ -25,9 +25,7 @@
 
 ## 개발과 기여
 
-인증·암호화 규약 변경에는 유지관리자 검토와 보안 검증이 필요합니다. [구조](ARCHITECTURE.md) · [기여 방법](CONTRIBUTING.md) · [보안 정책 및 제보](SECURITY.md)
-
-UI와 프로토콜의 변경 범위는 별도 문서에서 관리합니다. [디자인 원칙](docs/DESIGN_FOUNDATIONS.md) · [커스터마이징 범위](docs/CUSTOMIZATION_BOUNDARY.md) · [프로토콜 변경 절차](docs/PROTOCOL_GOVERNANCE.md)
+인증·암호화 규약 변경에는 유지관리자 검토와 보안 검증이 필요합니다. [구조](ARCHITECTURE.md) · [기여 방법](CONTRIBUTING.md) · [디자인 원칙](docs/DESIGN_FOUNDATIONS.md) · [보안 정책 및 제보](SECURITY.md)
 
 게시 전에는 다음 명령으로 작업 파일, 스테이징 영역, Git 이력과 암호화된 펌웨어를 검사하세요.
 
