@@ -1,6 +1,6 @@
 # AKFES Secure Messenger
 
-AKFES는 종단간 암호화 메신저입니다. Windows, macOS, Android, iPhone·iPad에서 사용할 앱은 [클라이언트 설치 안내](CLIENT_INSTALL.md)를 참고하세요.
+AKFES는 종단간 암호화 메신저입니다. 서버는 AKFES 운영자가 관리합니다. 기기용 앱의 배포 상태와 접속 절차는 [클라이언트 설치 안내](CLIENT_INSTALL.md)에서 확인할 수 있습니다.
 
 ## 웹 서버의 동작 원리
 
