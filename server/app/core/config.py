@@ -1,21 +1,22 @@
 from typing import List
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file='.env', case_sensitive=True)
+    model_config = SettingsConfigDict(env_file='.env', case_sensitive=True, hide_input_in_errors=True)
     APP_NAME: str = 'AKFES Secure Messenger'
-    DEBUG: bool = True
+    DEBUG: bool = False
     ROUTE_PROFILE: str = 'all'  # all (local only) | auth | api | realtime | home-friend
     CONTROL_PLANE_ENABLED: bool = True
 
-    JWT_ALGORITHM: str = 'HS256'
+    JWT_ALGORITHM: str = 'RS256'
     JWT_ISSUER: str = 'akfes-auth'
     JWT_AUDIENCE: str = 'akfes-api'
     JWT_PRIVATE_KEY_FILE: str = ''
     JWT_PUBLIC_KEY_FILE: str = ''
     AUTH_ISSUER_ENABLED: bool = True
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
-    SECRET_KEY: str = 'change-me-in-production-use-openssl-rand-hex-32'
+    SECRET_KEY: str = ''
 
     DATABASE_URL: str = 'sqlite+aiosqlite:///./akfes.db'
     DB_TLS_ENABLED: bool = False
@@ -56,7 +57,7 @@ class Settings(BaseSettings):
     FILE_MIN_FREE_BYTES: int = 1024 * 1024 * 1024
     FILE_STREAM_CHUNK_BYTES: int = 256 * 1024
 
-    ARDUINO_MASTER_SECRET: str = 'CHANGE-ME-ARDUINO-MASTER-SECRET'
+    ARDUINO_MASTER_SECRET: str = ''
     ARDUINO_VERIFIER_ENABLED: bool = True
     ARDUINO_ACTIONS: List[str] = ['device.approve','device.approval_policy','device.login','arduino.connect','arduino.pin_setup','secret.gate_register']
 
@@ -128,5 +129,16 @@ class Settings(BaseSettings):
     WS_IDLE_TIMEOUT_SECONDS: int = 90
 
     MAX_JSON_BODY_BYTES: int = 1_200_000
+
+    @model_validator(mode='after')
+    def require_provisioned_secrets(self):
+        required = ['SECRET_KEY']
+        if self.ARDUINO_VERIFIER_ENABLED:
+            required.append('ARDUINO_MASTER_SECRET')
+        for name in required:
+            value = getattr(self, name).strip()
+            if len(value) < 32 or value.lower().startswith(('change-me', 'change_me', 'changeme')):
+                raise ValueError(f'{name} must be a provisioned secret of at least 32 characters')
+        return self
 
 settings = Settings()

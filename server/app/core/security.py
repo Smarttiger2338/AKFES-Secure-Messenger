@@ -7,10 +7,12 @@ import uuid
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
 import bcrypt
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
-from jwt.exceptions import InvalidTokenError
+from jwt.exceptions import InvalidKeyError, InvalidTokenError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
@@ -70,16 +72,37 @@ async def verify_password_async(plain: str, hashed: str) -> bool:
 
 
 @lru_cache(maxsize=16)
-def _read_key_versioned(path: str, mtime_ns: int) -> str:
+def _read_key_versioned(path: str, mtime_ns: int, label: str) -> RSAPrivateKey | RSAPublicKey:
     del mtime_ns
-    return Path(path).read_text(encoding='utf-8')
+    key = jwt.get_algorithm_by_name('RS256').prepare_key(Path(path).read_bytes())
+    expected = RSAPrivateKey if label == 'JWT_PRIVATE_KEY_FILE' else RSAPublicKey
+    if not isinstance(key, expected) or key.key_size < 2048:
+        raise ValueError('Unexpected RSA key type or size')
+    return key
 
 
-def _read_key(path: str, label: str) -> str:
+def _read_key(path: str, label: str) -> RSAPrivateKey | RSAPublicKey:
     p = Path(path)
     if not path or not p.is_file():
-        raise RuntimeError(f'{label} is missing: {path!r}')
-    return _read_key_versioned(str(p), p.stat().st_mtime_ns)
+        raise RuntimeError(f'{label} requires a readable RSA key file')
+    try:
+        return _read_key_versioned(str(p), p.stat().st_mtime_ns, label)
+    except (OSError, ValueError, TypeError, UnsupportedAlgorithm, InvalidKeyError):
+        raise RuntimeError(f'{label} requires a valid RSA key of at least 2048 bits') from None
+
+
+def validate_jwt_configuration() -> None:
+    if not settings.AUTH_ISSUER_ENABLED and settings.JWT_PRIVATE_KEY_FILE:
+        raise RuntimeError('A verification-only node must not be configured with a JWT private key')
+    if settings.DEBUG and settings.JWT_ALGORITHM == 'HS256':
+        return
+    if settings.JWT_ALGORITHM != 'RS256':
+        raise RuntimeError('JWT_ALGORITHM must be RS256 outside explicit HS256 development mode')
+    public = _read_key(settings.JWT_PUBLIC_KEY_FILE, 'JWT_PUBLIC_KEY_FILE')
+    if settings.AUTH_ISSUER_ENABLED:
+        private = _read_key(settings.JWT_PRIVATE_KEY_FILE, 'JWT_PRIVATE_KEY_FILE')
+        if private.public_key().public_numbers() != public.public_numbers():
+            raise RuntimeError('JWT private and public keys must form a matching pair')
 
 
 def create_access_token(user_id: str, device_id: str, session_version: int = 1) -> str:

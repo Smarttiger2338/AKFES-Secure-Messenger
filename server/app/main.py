@@ -8,6 +8,7 @@ from app.core.config import settings
 from app.core.friend_gateway import validate_friend_gateway
 from app.core.database import AsyncSessionLocal,database_ready,init_db
 from app.core.redis_client import make_redis_client
+from app.core.security import validate_jwt_configuration
 from app.routers import admin,arduino,auth,conversations,devices,files,keys,notifications,profile,security,social,users,ws
 from app.push import shutdown_push_delivery,validate_push_configuration
 from app.realtime import event_bus
@@ -26,23 +27,20 @@ async def stale_upload_cleanup_worker():
         await asyncio.sleep(3600)
 
 def validate_production_security():
+    validate_jwt_configuration()
     friend = settings.ROUTE_PROFILE == 'home-friend'
     if friend:
         validate_friend_gateway(settings)
     elif settings.DEBUG:return
-    if len(settings.SECRET_KEY)<32 or settings.SECRET_KEY.startswith('change-me-'):
-        raise RuntimeError('Production SECRET_KEY must be a provisioned shared random secret')
     if not friend and settings.ROUTE_PROFILE not in {'auth','api','realtime'}:raise RuntimeError('Production ROUTE_PROFILE must be auth, api, or realtime')
-    if settings.JWT_ALGORITHM!='RS256' or not settings.JWT_PUBLIC_KEY_FILE:raise RuntimeError('Production JWT verification must use RS256 public key')
     if settings.ROUTE_PROFILE=='auth':
-        if not settings.AUTH_ISSUER_ENABLED or not settings.JWT_PRIVATE_KEY_FILE:raise RuntimeError('Auth profile requires JWT issuer private key')
-        if not settings.ARDUINO_VERIFIER_ENABLED or len(settings.ARDUINO_MASTER_SECRET)<32 or settings.ARDUINO_MASTER_SECRET.startswith('CHANGE-ME'):raise RuntimeError('Auth profile requires provisioned Arduino master secret')
+        if not settings.AUTH_ISSUER_ENABLED:raise RuntimeError('Auth profile requires the JWT issuer')
+        if not settings.ARDUINO_VERIFIER_ENABLED:raise RuntimeError('Auth profile requires the Arduino verifier')
         if settings.FILES_ENABLED:raise RuntimeError('Auth profile must not mount file service')
         if settings.CONTROL_PLANE_ENABLED:raise RuntimeError('Auth profile must not mount the control-plane REST API')
         if settings.REDIS_REALTIME_SUBSCRIBE_ENABLED:raise RuntimeError('Auth profile must publish revocations without subscribing to realtime traffic')
     if settings.ROUTE_PROFILE=='api':
         if settings.AUTH_ISSUER_ENABLED or settings.ARDUINO_VERIFIER_ENABLED:raise RuntimeError('General API profile must not hold issuer or Arduino verifier privileges')
-        if settings.JWT_PRIVATE_KEY_FILE:raise RuntimeError('General API profile must not receive JWT private key')
         if settings.CONTROL_PLANE_ENABLED and not settings.FILES_ENABLED:raise RuntimeError('Node1 control-plane API must mount the encrypted file service')
         if not settings.CONTROL_PLANE_ENABLED and settings.FILES_ENABLED:raise RuntimeError('Data-plane API must not mount the encrypted file service')
         if settings.REDIS_REALTIME_SUBSCRIBE_ENABLED:raise RuntimeError('General API publishes realtime events but must not subscribe to user channels')
@@ -50,7 +48,6 @@ def validate_production_security():
         if settings.AUTH_ISSUER_ENABLED or settings.ARDUINO_VERIFIER_ENABLED:raise RuntimeError('Realtime profile must not hold issuer or Arduino verifier privileges')
         if settings.CONTROL_PLANE_ENABLED or settings.FILES_ENABLED:raise RuntimeError('Realtime profile must not mount REST control-plane or file capabilities')
         if settings.AUTO_CREATE_SCHEMA:raise RuntimeError('Realtime profile must use a read-only database role')
-        if settings.JWT_PRIVATE_KEY_FILE:raise RuntimeError('Realtime profile must not receive JWT private key')
         if not settings.REDIS_REALTIME_SUBSCRIBE_ENABLED:raise RuntimeError('Realtime profile must subscribe to user event channels')
     if not friend and settings.DATABASE_URL.startswith('postgresql+') and not settings.DB_TLS_ENABLED:raise RuntimeError('PostgreSQL TLS must be enabled')
     if (not friend and not settings.REDIS_TLS_ENABLED) or not settings.RATE_LIMIT_FAIL_CLOSED:raise RuntimeError('Redis TLS and fail-closed security rate limiting are required')
