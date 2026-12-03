@@ -53,6 +53,12 @@ class FriendInviteSummary(BaseModel):
     invite_id: str
     expires_at: str
 
+class FriendInviteClaimRequest(StrictRequest):
+    token: str = Field(repr=False)
+
+class FriendInviteClaimed(BaseModel):
+    invite_id: str
+
 class FriendInviteCreated(FriendInviteSummary):
     token: str = Field(repr=False)
 

@@ -50,11 +50,27 @@ def _unavailable() -> HTTPException:
     return HTTPException(403, "Friend invitation is unavailable")
 
 
+def _token_digest(token: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        raise _unavailable()
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
 def _summary(invite_id: str, expires_at: datetime) -> schemas.FriendInviteSummary:
     # SQLite returns the UTC timestamp without a timezone.
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
     return schemas.FriendInviteSummary(invite_id=invite_id, expires_at=expires_at.isoformat())
+
+
+async def _lock_active_device(db: AsyncSession, user: User, device: Device) -> None:
+    active = await db.scalar(select(Device.device_id).where(
+        Device.device_id == device.device_id, Device.user_id == user.id,
+        Device.status == "approved", Device.revoked_at.is_(None),
+        Device.session_version == device.session_version,
+    ).with_for_update())
+    if not active:
+        raise HTTPException(403, "An active signed-in device is required")
 
 
 async def _require_issuer(db: AsyncSession, current: tuple[User, Device], *, lock: bool = False) -> User:
@@ -63,17 +79,7 @@ async def _require_issuer(db: AsyncSession, current: tuple[User, Device], *, loc
         raise HTTPException(403, "Friend invitations are not enabled for this account")
     if lock:
         await lock_account(db, user)
-        active = await db.scalar(
-            select(Device.device_id).where(
-                Device.device_id == device.device_id,
-                Device.user_id == user.id,
-                Device.status == "approved",
-                Device.revoked_at.is_(None),
-                Device.session_version == device.session_version,
-            ).with_for_update()
-        )
-        if not active:
-            raise HTTPException(403, "An active signed-in device is required")
+        await _lock_active_device(db, user, device)
     return user
 
 
@@ -133,9 +139,9 @@ async def revoke(db: AsyncSession, current: tuple, invite_id: uuid.UUID):
 
 
 async def authorize_registration(db: AsyncSession, token: str, username: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token) or privileged_username(settings, username):
+    if privileged_username(settings, username):
         raise _unavailable()
-    digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+    digest = _token_digest(token)
     inviter = await db.scalar(
         select(User).join(FriendInvite, FriendInvite.inviter_id == User.id)
         .where(FriendInvite.token_digest == digest, *_available(datetime.now(timezone.utc)))
@@ -159,6 +165,28 @@ async def claim(db: AsyncSession, digest: str, user_id: str):
     if not claimed:
         # Raising rolls back the account and device insertions in this transaction.
         raise _unavailable()
+    return claimed
+
+
+async def redeem_for_member(db: AsyncSession, current: tuple[User, Device], token: str):
+    user, device = current
+    digest = _token_digest(token)
+    if not settings.AUTH_ISSUER_ENABLED or not eligible_inviter(settings, user):
+        raise _unavailable()
+    inviter = await db.scalar(select(User).join(FriendInvite, FriendInvite.inviter_id == User.id)
+                              .where(FriendInvite.token_digest == digest))
+    if inviter is None or inviter.id == user.id or not eligible_inviter(settings, inviter):
+        raise _unavailable()
+    # Lock in the same order when two people accept one another's invitations.
+    for account in sorted((user, inviter), key=lambda account: account.id):
+        await lock_account(db, account)
+    await _lock_active_device(db, user, device)
+    # A lost response can be retried by this account from another approved device.
+    previous = await db.scalar(select(FriendInvite.invite_id).where(
+        FriendInvite.token_digest == digest, FriendInvite.claimed_user_id == user.id,
+        FriendInvite.revoked_at.is_(None),
+    ))
+    return previous or await claim(db, digest, user.id)
 
 
 async def pending_conversation(db: AsyncSession, user_id: str) -> bool:

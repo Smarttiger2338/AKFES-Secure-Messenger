@@ -188,6 +188,14 @@ async def list_friend_invites(current: tuple = Depends(get_current_user), db: As
     return await friend_invites.list_active(db, current)
 
 
+@router.post('/friend-invites/claim', response_model=schemas.FriendInviteClaimed)
+async def redeem_friend_invite(body: schemas.FriendInviteClaimRequest, current: tuple = Depends(get_current_user),
+                               db: AsyncSession = Depends(get_db)):
+    invite_id = await friend_invites.redeem_for_member(db, current, body.token)
+    await db.commit()
+    return schemas.FriendInviteClaimed(invite_id=invite_id)
+
+
 @router.delete('/friend-invites/{invite_id}', status_code=204)
 async def cancel_friend_invite(invite_id: uuid.UUID, current: tuple = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     await friend_invites.revoke(db, current, invite_id)

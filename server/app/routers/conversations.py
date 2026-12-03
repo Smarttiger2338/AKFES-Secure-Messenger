@@ -307,19 +307,27 @@ def _direct_summary(room: Conversation, peer: User, viewer_id: str):
 
 
 @router.post('/from-invite', response_model=schemas.ConversationSummary | None)
-async def open_invited_conversation(current: tuple = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def open_invited_conversation(current: tuple = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+                                    invite_id: uuid.UUID | None = None):
     require_control_plane()
     user, device = current
-    claim = select(FriendInvite).where(FriendInvite.claimed_user_id == user.id, FriendInvite.revoked_at.is_(None))
+    conditions = [FriendInvite.claimed_user_id == user.id, FriendInvite.revoked_at.is_(None)]
+    if invite_id is not None:
+        conditions.append(FriendInvite.invite_id == str(invite_id))
     if db.get_bind().dialect.name == 'sqlite':
         # SQLite has no row locks. A write reservation serializes finalization.
-        await db.execute(update(FriendInvite).where(FriendInvite.claimed_user_id == user.id)
+        await db.execute(update(FriendInvite).where(*conditions)
                          .values(conversation_id=FriendInvite.conversation_id))
-    invite = await db.scalar(claim.with_for_update())
+    # Older clients open their registration invite without an ID. Resume an
+    # unfinished claim first; explicit links always select their exact claim.
+    claim = select(FriendInvite).where(*conditions).order_by(
+        FriendInvite.conversation_id.is_(None).desc(), FriendInvite.created_at.desc(), FriendInvite.invite_id
+    ).limit(1).with_for_update()
+    invite = await db.scalar(claim)
     if invite is None:
         return None
     peer = await db.get(User, invite.inviter_id)
-    if peer is None or peer.id == user.id or not eligible_inviter(settings, peer):
+    if peer is None or peer.id == user.id or not eligible_inviter(settings, peer) or not eligible_inviter(settings, user):
         raise HTTPException(409, 'Invited conversation is unavailable')
     pair = ':'.join(sorted((user.id, peer.id)))
     if await db.scalar(select(Friendship.id).where(Friendship.pair_key == pair, Friendship.status == 'blocked')):

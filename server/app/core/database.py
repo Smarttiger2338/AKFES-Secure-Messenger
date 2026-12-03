@@ -30,6 +30,39 @@ def migrate_device_approval_policy(connection, inspector):
                 AND revoked_at IS NULL AND arduino_pin_key_wrapped IS NOT NULL)"""))
 
 
+def migrate_friend_invite_claims(connection, inspector):
+    """Each link stays single-use; an existing account may claim multiple links."""
+    if connection.dialect.name == 'postgresql':
+        legacy = next((constraint for constraint in inspector.get_unique_constraints('friend_invites')
+                       if constraint['column_names'] == ['claimed_user_id']), None)
+        if legacy is None:
+            return
+        name = connection.dialect.identifier_preparer.quote(legacy['name'])
+        connection.exec_driver_sql(f'ALTER TABLE friend_invites DROP CONSTRAINT IF EXISTS {name}')
+        connection.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_friend_invites_claimed_user_id '
+                                   'ON friend_invites (claimed_user_id)')
+    elif connection.dialect.name == 'sqlite':
+        from app.models.friend_invite import FriendInvite
+        legacy = connection.exec_driver_sql("""
+            SELECT 1 FROM pragma_index_list('friend_invites') AS idx
+            JOIN pragma_index_info(idx.name) AS col
+            WHERE idx."unique" = 1 GROUP BY idx.name
+            HAVING count(*) = 1 AND max(col.name) = 'claimed_user_id'
+        """).scalar()
+        if not legacy:
+            return
+        # SQLite cannot drop an inline UNIQUE constraint. Start a write transaction
+        # before DDL so a failure also rolls back the original table and its contents.
+        connection.exec_driver_sql('UPDATE friend_invites SET invite_id=invite_id WHERE 0')
+        table = FriendInvite.__table__
+        columns = ', '.join(table.columns.keys())
+        connection.exec_driver_sql(f'CREATE TEMP TABLE previous_invite_claims AS SELECT {columns} FROM friend_invites')
+        table.drop(connection)
+        table.create(connection)
+        connection.exec_driver_sql(f'INSERT INTO friend_invites ({columns}) SELECT {columns} FROM previous_invite_claims')
+        connection.exec_driver_sql('DROP TABLE temp.previous_invite_claims')
+
+
 async def init_db():
     if not settings.AUTO_CREATE_SCHEMA:return
     from app.models import admin,conversation,device,file,key,message,push,security,social,user  # noqa
@@ -37,6 +70,8 @@ async def init_db():
         await conn.run_sync(Base.metadata.create_all)
         def migrate(c):
             insp=inspect(c);tables=set(insp.get_table_names())
+            if 'friend_invites' in tables:
+                migrate_friend_invite_claims(c, insp)
             if 'users' in tables:
                 cols={x['name'] for x in insp.get_columns('users')}
                 if c.dialect.name=='postgresql':c.execute(text('ALTER TABLE users ALTER COLUMN password_hash TYPE VARCHAR(255)'))
