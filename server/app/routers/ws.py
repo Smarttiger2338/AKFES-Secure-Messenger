@@ -16,6 +16,7 @@ from app.services.conversation_policy import require_conversation_access
 
 router = APIRouter()
 AUTH_FRAME_MAX = 8192
+AUTH_FRAME_TIMEOUT_SECONDS = 5
 logger = logging.getLogger(__name__)
 
 @router.websocket('/ws')
@@ -37,7 +38,7 @@ async def websocket_endpoint(websocket: WebSocket):
     token = ''
     user = device = None
     try:
-        raw_auth = await asyncio.wait_for(websocket.receive_text(), timeout=5)
+        raw_auth = await asyncio.wait_for(websocket.receive_text(), timeout=AUTH_FRAME_TIMEOUT_SECONDS)
         if len(raw_auth.encode('utf-8')) > AUTH_FRAME_MAX:
             raise ValueError('auth too large')
         auth = json.loads(raw_auth)
@@ -45,6 +46,10 @@ async def websocket_endpoint(websocket: WebSocket):
             raise ValueError('invalid auth')
         token = auth['token']
     except WebSocketDisconnect:
+        return
+    except asyncio.TimeoutError:
+        # A suspended client may miss this handshake without losing its HTTP session.
+        await websocket.close(code=1013, reason='Authentication frame timed out')
         return
     except Exception:
         await websocket.close(code=4001, reason='Invalid authentication frame')
