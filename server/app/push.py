@@ -9,7 +9,7 @@ import jwt
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey, SECP256R1
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
-from sqlalchemy import and_, delete, select
+from sqlalchemy import and_, delete, select, tuple_
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
@@ -164,19 +164,20 @@ async def _notify_users(
             "event": event,
             "conversation_id": conversation_id,
         }
-        invalid_ids: list[str] = []
+        invalid_registrations: list[tuple[str, str]] = []
         for registration in registrations:
             try:
-                _, invalid = await provider.send(registration, payload, conversation_id)
+                _, invalid = await provider.send(registration, {**payload, "device_id": registration.device_id}, conversation_id)
                 if invalid:
-                    invalid_ids.append(registration.device_id)
+                    invalid_registrations.append((registration.device_id, registration.token_ciphertext))
             except Exception as exc:
                 logger.warning(
                     "APNS delivery failed token=%s error_type=%s",
                     registration.token_sha256[:12], type(exc).__name__,
                 )
-        if invalid_ids:
-            await db.execute(delete(PushRegistration).where(PushRegistration.device_id.in_(invalid_ids)))
+        if invalid_registrations:
+            await db.execute(delete(PushRegistration).where(
+                tuple_(PushRegistration.device_id, PushRegistration.token_ciphertext).in_(invalid_registrations)))
             await db.commit()
 
 

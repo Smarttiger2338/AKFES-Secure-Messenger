@@ -6,10 +6,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from app.core.config import settings
 from app.core.friend_gateway import validate_friend_gateway
+from app.core.request_size import JsonBodyLimitMiddleware
 from app.core.database import AsyncSessionLocal,database_ready,init_db
 from app.core.redis_client import make_redis_client
 from app.core.security import validate_jwt_configuration
-from app.routers import admin,arduino,auth,conversations,devices,files,keys,notifications,profile,security,social,users,ws
+from app.routers import admin,arduino,auth,conversations,devices,files,history_transfers,keys,notifications,profile,security,social,users,ws
 from app.push import shutdown_push_delivery,validate_push_configuration
 from app.realtime import event_bus
 
@@ -19,7 +20,7 @@ async def stale_upload_cleanup_worker():
     while True:
         try:
             async with AsyncSessionLocal() as db:
-                await files.cleanup_stale_pending(db);await db.commit()
+                await files.cleanup_stale_pending(db)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -86,14 +87,10 @@ app=FastAPI(title='AKFES Secure Messenger API',version='1',description='AKFES se
     docs_url='/docs' if settings.DEBUG else None,redoc_url='/redoc' if settings.DEBUG else None,openapi_url='/openapi.json' if settings.DEBUG else None)
 app.add_middleware(TrustedHostMiddleware,allowed_hosts=settings.TRUSTED_HOSTS)
 app.add_middleware(CORSMiddleware,allow_origins=settings.CORS_ORIGINS,allow_credentials=False,allow_methods=['GET','POST','PUT','PATCH','DELETE','OPTIONS'],allow_headers=['Authorization','Content-Type','X-Arduino-Grant','X-Admin-Step-Up'])
+app.add_middleware(JsonBodyLimitMiddleware)
 
 @app.middleware('http')
 async def hardening(request:Request,call_next):
-    ct=request.headers.get('content-type','').lower();cl=request.headers.get('content-length')
-    if 'application/json' in ct and cl:
-        try:
-            if int(cl)>settings.MAX_JSON_BODY_BYTES:return Response(status_code=413)
-        except ValueError:return Response(status_code=400)
     response=await call_next(request)
     response.headers.update({'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer','Cache-Control':'no-store','Permissions-Policy':'camera=(), display-capture=(), microphone=(), geolocation=()','Cross-Origin-Opener-Policy':'same-origin','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"})
     if not settings.DEBUG:response.headers['Strict-Transport-Security']='max-age=31536000; includeSubDomains'
@@ -109,6 +106,7 @@ if settings.ROUTE_PROFILE in {'all','api','home-friend'} and (settings.CONTROL_P
     app.include_router(users.router,prefix='/api/users',tags=['users']);app.include_router(devices.router,prefix='/api/devices',tags=['devices'])
     app.include_router(conversations.router,prefix='/api/conversations',tags=['conversations']);app.include_router(keys.router,prefix='/api/keys',tags=['keys'])
     app.include_router(files.router,prefix='/api/files',tags=['files']);app.include_router(security.router,prefix='/api/security',tags=['security'])
+    app.include_router(history_transfers.router,prefix='/api/history-transfers',tags=['history transfer'])
     app.include_router(profile.router,prefix='/api/profile',tags=['profile'])
     if settings.ROUTE_PROFILE != 'home-friend':
         app.include_router(admin.router,prefix='/api/admin',tags=['admin'])

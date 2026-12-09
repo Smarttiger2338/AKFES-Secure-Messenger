@@ -65,11 +65,13 @@ def migrate_friend_invite_claims(connection, inspector):
 
 async def init_db():
     if not settings.AUTO_CREATE_SCHEMA:return
-    from app.models import admin,conversation,device,file,key,message,push,security,social,user  # noqa
+    from app.models import admin,conversation,device,file,history_transfer,key,message,push,security,social,user  # noqa
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         def migrate(c):
             insp=inspect(c);tables=set(insp.get_table_names())
+            if 'push_registrations' in tables and 'removal_digest' not in {col['name'] for col in insp.get_columns('push_registrations')}:
+                c.execute(text('ALTER TABLE push_registrations ADD COLUMN removal_digest VARCHAR(64)'))
             if 'friend_invites' in tables:
                 migrate_friend_invite_claims(c, insp)
             if 'users' in tables:

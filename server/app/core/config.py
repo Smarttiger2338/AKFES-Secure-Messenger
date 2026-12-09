@@ -2,6 +2,8 @@ from typing import List
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+MAX_CONVERSATION_MEMBERS = 20
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', case_sensitive=True, hide_input_in_errors=True)
     APP_NAME: str = 'AKFES Secure Messenger'
@@ -129,6 +131,18 @@ class Settings(BaseSettings):
     WS_IDLE_TIMEOUT_SECONDS: int = 90
 
     MAX_JSON_BODY_BYTES: int = 1_200_000
+
+    @property
+    def max_message_recipients(self) -> int:
+        # The sender can also synchronize to their other devices. Preserve the
+        # old batch allowance if an operator lowers the active-device limit.
+        return max(100, MAX_CONVERSATION_MEMBERS * self.MAX_ACTIVE_DEVICES_PER_USER - 1)
+
+    @property
+    def max_message_batch_bytes(self) -> int:
+        # Allow the clients' 4,000 UTF-16 units, encrypted and encoded for
+        # each recipient, including the second envelope used for secret text.
+        return max(self.MAX_JSON_BODY_BYTES, self.max_message_recipients * 32 * 1024)
 
     @model_validator(mode='after')
     def require_provisioned_secrets(self):

@@ -1,5 +1,6 @@
 from typing import List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from app.core.config import MAX_CONVERSATION_MEMBERS, settings
 
 class StrictRequest(BaseModel):
     model_config=ConfigDict(extra='forbid')
@@ -99,12 +100,19 @@ class APNSRegistrationRequest(StrictRequest):
     def normalize_device_token(cls,v):
         if len(v)%2:raise ValueError('APNS device token must contain complete bytes')
         return v.lower()
+class APNSManagedRegistrationRequest(APNSRegistrationRequest):
+    removal_digest: str = Field(min_length=64, max_length=64, pattern=r'^[0-9a-f]{64}$')
+
 class APNSRegistrationResponse(BaseModel): status:str; device_id:str
+
+class APNSRemovalRequest(StrictRequest):
+    device_id: str = Field(min_length=36, max_length=36)
+    removal_token: str = Field(min_length=64, max_length=64, pattern=r'^[0-9a-f]{64}$')
 
 class CreateDirectRequest(StrictRequest): peer_user_id:str=Field(...,min_length=36,max_length=36)
 class CreateGroupRequest(StrictRequest):
     name:str=Field(...,min_length=1,max_length=80)
-    member_user_ids:List[str]=Field(...,min_length=1,max_length=19)
+    member_user_ids:List[str]=Field(...,min_length=1,max_length=MAX_CONVERSATION_MEMBERS - 1)
     @field_validator('name')
     @classmethod
     def group_name_not_blank(cls,v):
@@ -159,7 +167,7 @@ class SendMessageRequest(StrictRequest):
             raise ValueError('encrypted_file_id is only valid for file messages')
         return self
 class SendMessageBatchRequest(StrictRequest):
-    messages:List[SendMessageRequest]=Field(...,min_length=1,max_length=100)
+    messages:List[SendMessageRequest]=Field(...,min_length=1,max_length=settings.max_message_recipients)
     @model_validator(mode='after')
     def consistent_batch(self):
         logical={m.logical_message_id for m in self.messages}

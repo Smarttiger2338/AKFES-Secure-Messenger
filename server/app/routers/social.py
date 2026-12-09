@@ -5,6 +5,7 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import MAX_CONVERSATION_MEMBERS
 from app.core.database import get_db
 from app.core.roles import require_control_plane
 from app.core.rate_limit import allow_conversation_request, allow_conversation_target
@@ -322,7 +323,7 @@ async def add_server_member(server_id: str, body: schemas.CommunityMemberAdd, cu
     if await db.get(CommunityServerMember, (server_id, body.user_id)) is not None:
         return await _community_result(db, user_id, server_id)
     count = await db.scalar(select(func.count()).select_from(CommunityServerMember).where(CommunityServerMember.server_id == server_id))
-    if count >= 20:
+    if count >= MAX_CONVERSATION_MEMBERS:
         raise HTTPException(409, 'Encrypted server member limit reached')
     db.add(CommunityServerMember(server_id=server_id, user_id=body.user_id, role='member'))
     channel_ids = await db.scalars(select(Conversation.id).where(Conversation.server_id == server_id))

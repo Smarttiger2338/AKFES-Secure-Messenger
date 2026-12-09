@@ -369,15 +369,23 @@ async def get_or_create_direct(body:schemas.CreateDirectRequest,current:tuple=De
 async def accept_conversation(conversation_id:str,current:tuple=Depends(get_current_user),db:AsyncSession=Depends(get_db)):
     require_control_plane();user,_=current
     c,changed=await transition_conversation(db,conversation_id,user.id,'accepted');await db.commit()
-    requester=c.requested_by_user_id
-    if changed and requester:await event_bus.publish_to_user(requester,{'type':'conversation_accepted','conversation_id':c.id})
     peer=(await db.execute(select(User).join(ConversationMember,ConversationMember.user_id==User.id).where(ConversationMember.conversation_id==c.id,ConversationMember.user_id!=user.id))).scalar_one()
+    if changed:
+        for member_id in (peer.id, user.id):
+            await event_bus.publish_to_user(member_id, {'type':'conversation_accepted','conversation_id':c.id})
     return schemas.ConversationSummary(conversation_id=c.id,type=c.type,peer=schemas.UserPublic(user_id=peer.id,username=peer.username,nickname=peer.nickname or peer.username),request_status='accepted')
 
 @router.post('/{conversation_id}/reject',status_code=204)
 async def reject_conversation(conversation_id:str,current:tuple=Depends(get_current_user),db:AsyncSession=Depends(get_db)):
     require_control_plane();user,_=current
-    await transition_conversation(db,conversation_id,user.id,'rejected');await db.commit();return None
+    _, changed = await transition_conversation(db, conversation_id, user.id, 'rejected')
+    if not changed:
+        return
+    members = (await db.scalars(select(ConversationMember.user_id).where(
+        ConversationMember.conversation_id == conversation_id))).all()
+    await db.commit()
+    for member_id in members:
+        await event_bus.publish_to_user(member_id, {'type':'conversation_settings_changed','conversation_id':conversation_id})
 
 async def require_group_devices(db: AsyncSession, room_id: str, sender_id: str, sent_to: set[str]) -> None:
     # An outer join keeps members with no usable device visible to this check.
