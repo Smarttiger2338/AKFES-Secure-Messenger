@@ -17,8 +17,7 @@ for name in required:
 env.update(AKFES_DOMAIN='messenger.example.invalid', AKFES_DATA_DIR='/tmp/ci-data',
            AKFES_SECRETS_DIR='/tmp/ci-secrets')
 command = ['docker', 'compose', '-f', str(compose), '--env-file', str(root / '.env.production'), 'config']
-subprocess.run(command + ['--no-interpolate'], check=True, env=env,
-               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+subprocess.run(['docker', 'compose', 'version'], check=True)
 rendered = subprocess.run(command + ['--format', 'json'], check=True, env=env,
                           capture_output=True, text=True)
 services = json.loads(rendered.stdout)['services']
