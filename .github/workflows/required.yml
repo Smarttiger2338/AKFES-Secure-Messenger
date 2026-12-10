@@ -21,6 +21,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Verify checks on incoming commits
+        if: ${{ github.ref != 'refs/heads/main' && !inputs.replay_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/ci/check_ancestry.py
       - id: resolve
         env:
           REPLAY: ${{ inputs.replay_release || false }}
@@ -40,11 +46,16 @@ jobs:
           echo "Checking commit \`$sha\`" >> "$GITHUB_STEP_SUMMARY"
 
   client:
+    name: ${{ inputs.replay_release && 'release / client' || 'client' }}
+    if: ${{ always() }}
     needs: target
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     environment: release-validation
     steps:
+      - name: Require successful target validation
+        if: ${{ needs.target.result != 'success' }}
+        run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -68,11 +79,16 @@ jobs:
           grep -E '^# (tests|pass|fail) [0-9]+$' "$RUNNER_TEMP/client-tests.log" | tee -a "$GITHUB_STEP_SUMMARY"
 
   server-source:
+    name: ${{ inputs.replay_release && 'release / server-source' || 'server-source' }}
+    if: ${{ always() }}
     needs: target
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     environment: release-validation
     steps:
+      - name: Require successful target validation
+        if: ${{ needs.target.result != 'success' }}
+        run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -100,11 +116,16 @@ jobs:
           grep -Eo '[0-9]+ passed' "$RUNNER_TEMP/server-tests.log" | tail -1 | tee -a "$GITHUB_STEP_SUMMARY"
 
   deployment-contract:
+    name: ${{ inputs.replay_release && 'release / deployment-contract' || 'deployment-contract' }}
+    if: ${{ always() }}
     needs: target
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     environment: release-validation
     steps:
+      - name: Require successful target validation
+        if: ${{ needs.target.result != 'success' }}
+        run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -132,7 +153,7 @@ jobs:
           repo="repos/$GITHUB_REPOSITORY"
           jobs=$(gh api "$repo/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100")
           for name in client server-source deployment-contract; do
-            job=$(jq -ce --arg name "$name" '[.jobs[] | select(.name == $name)] | select(length == 1) | first' <<< "$jobs")
+            job=$(jq -ce --arg name "release / $name" '[.jobs[] | select(.name == $name)] | select(length == 1) | first' <<< "$jobs")
             conclusion=$(jq -er .conclusion <<< "$job")
             case "$conclusion" in success|cancelled|timed_out) ;; *) conclusion=failure ;; esac
             job_url=$(jq -er .html_url <<< "$job")

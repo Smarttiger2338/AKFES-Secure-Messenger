@@ -1,6 +1,6 @@
 # Required validation
 
-Push the proposed commit to `codex/ci-candidate`. After all three GitHub Actions checks pass, promote that same commit to `main`. Both branches run the workflow. Only trusted release maintainers should have write access to these branches or the validation environment.
+Push the proposed commit to `codex/ci-candidate`. After all three GitHub Actions checks pass, promote that same commit to `main`. Both branches run the workflow. PRs are disabled. The protected branch applies the same three required checks to administrators. If a candidate introduces several commits, each new ancestor must already have three successful checks; the current run validates the tip. Only trusted release maintainers should have write access to these branches or the validation environment.
 
 - `client` verifies the encrypted release assets against their pinned hashes, builds the corresponding web client with TypeScript and runs its unit tests.
 - `server-source` installs the selected revision's hash-locked Python dependencies and runs the release server suite against that revision.
