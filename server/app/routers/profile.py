@@ -4,11 +4,12 @@ import json
 import re
 import secrets
 import smtplib
-import urllib.request
+import ssl
 import uuid
 from datetime import datetime, timezone
 from email.message import EmailMessage
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from redis.exceptions import WatchError
@@ -139,8 +140,11 @@ def _send_email(target: str, code: str) -> None:
     if not settings.EMAIL_SMTP_HOST or not settings.EMAIL_FROM:raise RuntimeError('Email verification provider is not configured')
     message=EmailMessage();message['Subject']='AKFES 이메일 인증 코드';message['From']=settings.EMAIL_FROM;message['To']=target
     message.set_content(f'AKFES 인증 코드는 {code} 입니다. {settings.CONTACT_VERIFICATION_TTL_SECONDS//60}분 안에 입력하세요.')
+    if not settings.DEBUG and not settings.EMAIL_SMTP_STARTTLS:
+        raise RuntimeError('Email verification requires STARTTLS')
     with smtplib.SMTP(settings.EMAIL_SMTP_HOST,settings.EMAIL_SMTP_PORT,timeout=10) as smtp:
-        if settings.EMAIL_SMTP_STARTTLS:smtp.starttls()
+        if settings.EMAIL_SMTP_STARTTLS:
+            smtp.starttls(context=ssl.create_default_context())
         if settings.EMAIL_SMTP_USERNAME:smtp.login(settings.EMAIL_SMTP_USERNAME,settings.EMAIL_SMTP_PASSWORD)
         smtp.send_message(message)
 
@@ -148,11 +152,14 @@ def _send_email(target: str, code: str) -> None:
 def _send_sms(target: str, code: str) -> None:
     if not settings.SMS_WEBHOOK_URL:raise RuntimeError('SMS verification provider is not configured')
     if not settings.DEBUG and not settings.SMS_WEBHOOK_URL.startswith('https://'):raise RuntimeError('SMS webhook must use HTTPS')
-    body=json.dumps({'to':target,'message':f'AKFES 인증 코드: {code}'}).encode()
-    headers={'Content-Type':'application/json'}
-    if settings.SMS_WEBHOOK_BEARER:headers['Authorization']=f'Bearer {settings.SMS_WEBHOOK_BEARER}'
-    with urllib.request.urlopen(urllib.request.Request(settings.SMS_WEBHOOK_URL,data=body,headers=headers,method='POST'),timeout=10) as response:
-        if response.status>=300:raise RuntimeError('SMS provider rejected the request')
+    headers = {}
+    if settings.SMS_WEBHOOK_BEARER:
+        headers['Authorization'] = f'Bearer {settings.SMS_WEBHOOK_BEARER}'
+    payload = {'to': target, 'message': f'AKFES 인증 코드: {code}'}
+    with httpx.stream('POST', settings.SMS_WEBHOOK_URL, json=payload, headers=headers,
+                      follow_redirects=False, timeout=10) as response:
+        if not response.is_success:
+            raise RuntimeError('SMS provider rejected the request')
 
 
 @router.get('/me',response_model=ProfileResponse)
