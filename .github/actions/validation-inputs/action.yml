@@ -1,0 +1,43 @@
+name: Restore verified test inputs
+description: Restore one component from the pinned, encrypted release fixture.
+inputs:
+  component:
+    required: true
+    description: Component to restore
+  identity:
+    required: true
+    description: Release validation identity
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        if ! command -v age >/dev/null; then
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq age
+        fi
+    - shell: bash
+      env:
+        COMPONENT: ${{ inputs.component }}
+        IDENTITY: ${{ inputs.identity }}
+      run: |
+        set -euo pipefail
+        umask 077
+        case "$COMPONENT" in client|server-tests|contract) ;; *) exit 1 ;; esac
+        manifest="$GITHUB_WORKSPACE/.github/ci/release.json"
+        tag=$(jq -er .tag "$manifest")
+        work="$RUNNER_TEMP/validation"
+        mkdir -m 700 -p "$work"
+        cd "$work"
+        files=(AKFES-CI-Inputs.tar.gz.age)
+        if [[ "$COMPONENT" == client ]]; then
+          files+=(AKFES-Client-Source.tar.gz.age AKFES-Web.tar.gz.age)
+        fi
+        for file in "${files[@]}"; do
+          curl -fsSL --retry 3 --max-time 60 -o "$file" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag/$file"
+          digest=$(jq -er --arg file "$file" '.sha256[$file]' "$manifest")
+          printf '%s  %s\n' "$digest" "$file" | sha256sum --check --status
+        done
+        age -d -i <(printf '%s\n' "$IDENTITY") AKFES-CI-Inputs.tar.gz.age \
+          | tar -xz --no-same-owner -- "$COMPONENT"
