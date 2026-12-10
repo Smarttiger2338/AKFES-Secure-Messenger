@@ -65,7 +65,7 @@ jobs:
           npm run build > "$RUNNER_TEMP/build.log" 2>&1
           test -s dist/index.html
           node --test tests/*.test.mjs > "$RUNNER_TEMP/client-tests.log" 2>&1
-          grep -E '^# (tests|pass|fail) [0-9]+$' "$RUNNER_TEMP/client-tests.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^# (tests|pass|fail) [0-9]+$' "$RUNNER_TEMP/client-tests.log" | tee -a "$GITHUB_STEP_SUMMARY"
 
   server-source:
     needs: target
@@ -97,7 +97,7 @@ jobs:
           cp -R "$RUNNER_TEMP/validation/server-tests" release_tests
           "$python" -m compileall -q app release_tests
           "$python" -m pytest -q > "$RUNNER_TEMP/server-tests.log" 2>&1
-          grep -Eo '[0-9]+ passed' "$RUNNER_TEMP/server-tests.log" | tail -1 >> "$GITHUB_STEP_SUMMARY"
+          grep -Eo '[0-9]+ passed' "$RUNNER_TEMP/server-tests.log" | tail -1 | tee -a "$GITHUB_STEP_SUMMARY"
 
   deployment-contract:
     needs: target
@@ -135,9 +135,10 @@ jobs:
             job=$(jq -ce --arg name "$name" '[.jobs[] | select(.name == $name)] | select(length == 1) | first' <<< "$jobs")
             conclusion=$(jq -er .conclusion <<< "$job")
             case "$conclusion" in success|cancelled|timed_out) ;; *) conclusion=failure ;; esac
+            job_url=$(jq -er .html_url <<< "$job")
             gh api --method POST "$repo/check-runs" -f name="$name" -f head_sha="$TESTED_SHA" \
-              -f status=completed -f conclusion="$conclusion" -f details_url="$(jq -er .html_url <<< "$job")" \
+              -f status=completed -f conclusion="$conclusion" -f details_url="$job_url" \
               -f external_id="$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$name" \
               -f 'output[title]'="Release validation: $name" \
-              -f 'output[summary]'="Result from the linked GitHub Actions job for commit $TESTED_SHA." --silent
+              -f 'output[summary]'="Commit $TESTED_SHA was validated by [the $name job]($job_url)." --silent
           done
