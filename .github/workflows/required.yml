@@ -30,17 +30,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/ci/check_ancestry.py
-      - id: assets
-        shell: bash
-        run: |
-          manifest=.github/ci/release.json
-          tag=$(jq -er .tag "$manifest")
-          [[ "$tag" =~ ^release-[0-9.]+$ ]]
-          id=$(jq -er '.release_id | numbers' "$manifest")
-          [[ "$id" =~ ^[0-9]+$ ]]
-          status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/$id")
-          case "$status" in 200) draft=false ;; 404) draft=true ;; *) exit 1 ;; esac
-          printf 'release_id=%s\ntag=%s\ndraft=%s\n' "$id" "$tag" "$draft" >> "$GITHUB_OUTPUT"
+      - name: Resolve pinned release with read-only credentials
+        id: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/ci/resolve_release.sh
       - id: resolve
         env:
           REPLAY: ${{ inputs.replay_release || false }}
