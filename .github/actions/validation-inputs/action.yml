@@ -1,6 +1,9 @@
 name: Restore verified test inputs
 description: Restore one component from the pinned, encrypted release fixture.
 inputs:
+  draft:
+    required: true
+    description: Use the encrypted assets staged from an unpublished draft
   component:
     required: true
     description: Component to restore
@@ -10,6 +13,11 @@ inputs:
 runs:
   using: composite
   steps:
+    - if: ${{ inputs.draft == 'true' }}
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: encrypted-release-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/validation
     - shell: bash
       run: |
         if ! command -v age >/dev/null; then
@@ -18,6 +26,8 @@ runs:
         fi
     - shell: bash
       env:
+        DRAFT: ${{ inputs.draft }}
+        GH_TOKEN: ${{ github.token }}
         COMPONENT: ${{ inputs.component }}
         IDENTITY: ${{ inputs.identity }}
       run: |
@@ -26,6 +36,11 @@ runs:
         case "$COMPONENT" in client|server-tests|contract) ;; *) exit 1 ;; esac
         manifest="$GITHUB_WORKSPACE/.github/ci/release.json"
         tag=$(jq -er .tag "$manifest")
+        release_id=$(jq -er '.release_id | numbers' "$manifest")
+        if [[ "$DRAFT" != true ]]; then
+          metadata=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id")
+          jq -e --arg tag "$tag" '.tag_name == $tag' <<< "$metadata" >/dev/null
+        fi
         work="$RUNNER_TEMP/validation"
         mkdir -m 700 -p "$work"
         cd "$work"
@@ -34,8 +49,10 @@ runs:
           files+=(AKFES-Client-Source.tar.gz.age AKFES-Web.tar.gz.age)
         fi
         for file in "${files[@]}"; do
-          curl -fsSL --retry 3 --max-time 60 -o "$file" \
-            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag/$file"
+          if [[ "$DRAFT" != true ]]; then
+            id=$(jq -er --arg file "$file" '[.assets[] | select(.name == $file and .state == "uploaded")] | select(length == 1) | .[0].id' <<< "$metadata")
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$file"
+          fi
           digest=$(jq -er --arg file "$file" '.sha256[$file]' "$manifest")
           printf '%s  %s\n' "$digest" "$file" | sha256sum --check --status
         done

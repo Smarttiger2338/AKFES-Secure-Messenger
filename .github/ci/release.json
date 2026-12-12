@@ -1,9 +1,9 @@
 {
-  "tag": "release-2026.12.10.1",
-  "commit": "f133d30e580761769f3b2319d7605431b208ddc7",
+  "tag": "release-2026.12.12.1",
+  "release_id": 479036904,
   "sha256": {
     "AKFES-CI-Inputs.tar.gz.age": "3b91fe4bce7a7ff5de4c09bd3dcfc93508ea430e2912434839b15ae2cc53a524",
     "AKFES-Client-Source.tar.gz.age": "65f3681a69b82bb599e6104cbf54e120cf724466c3d66fca141e630a8de23c2c",
-    "AKFES-Web.tar.gz.age": "af2a5d2a0155b0da7cd6c97e3b7d02e4a1ea6bf3482bce49c2da74259a1112b8"
+    "AKFES-Web.tar.gz.age": "b4139bb75de2d29e62bdb9319bc3697c7a5efa611b241bd2590e71886dd884a1"
   }
 }

@@ -17,6 +17,9 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
+      draft: ${{ steps.assets.outputs.draft }}
+      release_id: ${{ steps.assets.outputs.release_id }}
+      tag: ${{ steps.assets.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -27,6 +30,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/ci/check_ancestry.py
+      - id: assets
+        shell: bash
+        run: |
+          manifest=.github/ci/release.json
+          tag=$(jq -er .tag "$manifest")
+          [[ "$tag" =~ ^release-[0-9.]+$ ]]
+          id=$(jq -er '.release_id | numbers' "$manifest")
+          [[ "$id" =~ ^[0-9]+$ ]]
+          status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/$id")
+          case "$status" in 200) draft=false ;; 404) draft=true ;; *) exit 1 ;; esac
+          printf 'release_id=%s\ntag=%s\ndraft=%s\n' "$id" "$tag" "$draft" >> "$GITHUB_OUTPUT"
       - id: resolve
         env:
           REPLAY: ${{ inputs.replay_release || false }}
@@ -37,24 +51,57 @@ jobs:
             [[ "$GITHUB_REF" == refs/heads/main ]]
             manifest=.github/ci/release.json
             tag=$(jq -er .tag "$manifest")
-            sha=$(jq -er .commit "$manifest")
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object | select(.type == "commit") | .sha')
             [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-            actual=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')
-            [[ "$actual" == "$sha" ]]
+            git merge-base --is-ancestor "$sha" "$GITHUB_SHA"
+            git show "$sha:.github/ci/release.json" | cmp - "$manifest"
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Checking commit \`$sha\`" >> "$GITHUB_STEP_SUMMARY"
 
+  stage-draft:
+    if: ${{ needs.target.outputs.draft == 'true' }}
+    needs: target
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # GitHub requires push access to read a draft. This job only downloads ciphertext.
+      # It never checks out the repository, runs release code, or receives decryption keys.
+      - name: Read encrypted draft assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.target.outputs.release_id }}
+          RELEASE_TAG: ${{ needs.target.outputs.tag }}
+        run: |
+          set -euo pipefail
+          metadata=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
+          jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == true' <<< "$metadata" >/dev/null
+          mkdir "$RUNNER_TEMP/ciphertext"
+          cd "$RUNNER_TEMP/ciphertext"
+          for file in AKFES-CI-Inputs.tar.gz.age AKFES-Client-Source.tar.gz.age AKFES-Web.tar.gz.age; do
+            id=$(jq -er --arg file "$file" '[.assets[] | select(.name == $file and .state == "uploaded")] | select(length == 1) | .[0].id' <<< "$metadata")
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$file"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: encrypted-release-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ciphertext/*.age
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
   client:
     name: ${{ inputs.replay_release && 'release / client' || 'client' }}
     if: ${{ always() }}
-    needs: target
+    needs: [target, stage-draft]
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     environment: release-validation
     steps:
       - name: Require successful target validation
-        if: ${{ needs.target.result != 'success' }}
+        if: ${{ needs.target.result != 'success' || (needs.target.outputs.draft == 'true' && needs.stage-draft.result != 'success') }}
         run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -65,6 +112,7 @@ jobs:
           package-manager-cache: false
       - uses: ./.github/actions/validation-inputs
         with:
+          draft: ${{ needs.target.outputs.draft }}
           component: client
           identity: ${{ secrets.AKFES_CI_IDENTITY }}
       - name: Build the release client and run its unit tests
@@ -78,16 +126,28 @@ jobs:
           node --test tests/*.test.mjs > "$RUNNER_TEMP/client-tests.log" 2>&1
           grep -E '^# (tests|pass|fail) [0-9]+$' "$RUNNER_TEMP/client-tests.log" | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Compare encrypted web release with the source build
+        env:
+          IDENTITY: ${{ secrets.AKFES_CI_IDENTITY }}
+        working-directory: .github/ci/webcheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build -mod=readonly -o "$RUNNER_TEMP/webcheck" .
+          work="$RUNNER_TEMP/validation"
+          printf '%s\n' "$IDENTITY" | "$RUNNER_TEMP/webcheck" check \
+            "$work/AKFES-Web.tar.gz.age" ../web-check.age "$work/client/dist" | tee -a "$GITHUB_STEP_SUMMARY"
+
   server-source:
     name: ${{ inputs.replay_release && 'release / server-source' || 'server-source' }}
     if: ${{ always() }}
-    needs: target
+    needs: [target, stage-draft]
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     environment: release-validation
     steps:
       - name: Require successful target validation
-        if: ${{ needs.target.result != 'success' }}
+        if: ${{ needs.target.result != 'success' || (needs.target.outputs.draft == 'true' && needs.stage-draft.result != 'success') }}
         run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -102,6 +162,7 @@ jobs:
           python-version: '3.12'
       - uses: ./.github/actions/validation-inputs
         with:
+          draft: ${{ needs.target.outputs.draft }}
           component: server-tests
           identity: ${{ secrets.AKFES_CI_IDENTITY }}
       - name: Install locked requirements, compile and run server tests
@@ -118,19 +179,20 @@ jobs:
   deployment-contract:
     name: ${{ inputs.replay_release && 'release / deployment-contract' || 'deployment-contract' }}
     if: ${{ always() }}
-    needs: target
+    needs: [target, stage-draft]
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     environment: release-validation
     steps:
       - name: Require successful target validation
-        if: ${{ needs.target.result != 'success' }}
+        if: ${{ needs.target.result != 'success' || (needs.target.outputs.draft == 'true' && needs.stage-draft.result != 'success') }}
         run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: ./.github/actions/validation-inputs
         with:
+          draft: ${{ needs.target.outputs.draft }}
           component: contract
           identity: ${{ secrets.AKFES_CI_IDENTITY }}
       - name: Validate the Compose contract with synthetic settings
